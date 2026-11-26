@@ -36,13 +36,25 @@ any exit and when the target fills - a cancel not confirmed is tried again
 every limit_cancel_retry_sec (10) until the order is final. Refused by the
 exchange: the -50% buy stands. Opening below -30%: no limit order, the rules
 above.
-The option's expiry day as D+1 (owner, 14 Nov 2026 - every index; any other
-day the rules above): two LIMIT BUYs at the open - 50% at
-expiry_topup_first_loss_pct (-60%), the other 50% at
-expiry_topup_second_loss_pct (-87%); after each fill the target = the new
-average + expiry_target_pct (5%) - no cut, no trailing. The target filled
-first (or the exit): every limit buy left is cancelled. A limit buy refused:
-that level is bought at market when the price is there.
+The option's expiry day as D+1 (owner, 26 Nov 2026 - every index; any other
+day the rules above; was two limit buys, 50% at -60% and 50% at -87%): ONE
+LIMIT BUY at the open - expiry_topup_pct (100%) of the first amount at
+expiry_topup_loss_pct (-87%); filled, the target = the new average +
+expiry_target_pct (5%) - no cut, no trailing. The target filled first (or
+the exit): the limit buy is cancelled. Refused: bought at market when the
+price is there.
+The expiry hedge (owner, 26 Nov 2026 - only when D+1 is the option's expiry
+day): right after the BTST buy on day D, the cheapest option of the OTHER
+side (a CE trade buys a PE, a PE trade a CE), same index and expiry, priced
+within hedge_price_range (SENSEX / BANKNIFTY Rs 4-12, the rest Rs 2.5-10;
+none there: the top raised hedge_range_extend, 5 points), the most lots
+within hedge_amount_pct (10%) + hedge_amount_extra_pct (2.5%) of what the
+BTST buy cost - none if one lot does not fit. Target hedge_target_mult (20) x
+its buy price; refused (above the upper circuit), tried again every
+hedge_target_retry_sec (300) until it is placed, and sold at market if the
+price gets there meanwhile. Not hit: sold at market at exit_at (15:30) on the
+expiry day, with the BTST. Kept on the BTST's job (job["hedge"]), its own
+orders, its own P&L - never in the BTST's.
 GIFT Nifty is read at the entry day's close and at gift_check_at (01:00) and
 reported - information only (btst/gift.py). Read again at gift_target_at
 (09:11) on D+1, it sets the target (owner, 3 Nov 2026): g points in the
@@ -92,6 +104,7 @@ from datetime import datetime, time as dtime, timedelta
 from arb.instruments import IST, now_ist
 from btst import chart as CH
 from btst import gift as G
+from btst import hedge as H
 from btst import recorder as REC
 from btst import signal as S
 from btst import special as SP
@@ -100,8 +113,9 @@ from btst.contracts import days_left, find_option, tick_round
 from btst.logbook import fmt
 
 
-# The resting limit top-ups a job can have: one at -53%; on the option's expiry day one at -60%
-# and one at -87% (owner, 14 Nov 2026).
+# The resting limit top-ups a job can have: one at -53%; on the option's expiry day one at -87%
+# (owner, 26 Nov 2026). limit_topup2 is the second of the old expiry rule (-60% / -87%, 14 Nov 2026):
+# still read for the jobs that have one.
 LIMIT_KEYS = ("limit_topup", "limit_topup2")
 GIFT_MOVES = ("raise", "lower")            # a morning GIFT decision that changes the target
 
@@ -111,7 +125,11 @@ RULE_DEFAULTS = {"exit_at": "15:30", "exit_for_new_signal": True, "topup_first_l
                  "trail_step_points": 1.0, "amo_at": "17:00", "market_open": "09:15", "market_close": "15:45",
                  "session_refresh_at": "09:14", "trade_amount": 0, "amount_tolerance_pct": 5.0,
                  "principal": 0, "trade_pct": 10.0, "topup_tolerance_pct": 10.0, "limit_topup_loss_pct": 0.0,
-                 "expiry_topup_first_loss_pct": 60.0, "expiry_topup_second_loss_pct": 87.0, "expiry_target_pct": 5.0,
+                 "expiry_topup_loss_pct": 87.0, "expiry_topup_pct": 100.0, "expiry_target_pct": 5.0,
+                 "hedge_enabled": True, "hedge_price_range": {"SENSEX": [4.0, 12.0], "BANKNIFTY": [4.0, 12.0],
+                                                              "default": [2.5, 10.0]},
+                 "hedge_range_extend": 5.0, "hedge_amount_pct": 10.0, "hedge_amount_extra_pct": 2.5,
+                 "hedge_target_mult": 20.0, "hedge_target_retry_sec": 300,
                  "gift_check_at": "01:00", "gift_base_at": "16:35", "gift_base_until": "17:00",
                  "gift_target_at": "09:11", "gift_target_min_points": 160.0,
                  "gift_target_max_mult": 3.9, "gift_target_deduct": 0.2, "gift_target_until": "09:15",
@@ -145,7 +163,7 @@ def _first_line(text, n=90):
 
 class BtstStrategy:
     def __init__(self, cfg, store, broker, master_fn, llm, channel, log=print, now=now_ist,
-                 notifier=None, cost_model=None, prices=None, recorder=None, candles=None):
+                 notifier=None, cost_model=None, prices=None, recorder=None, candles=None, quotes=None):
         self.cfg, self.store, self.broker = cfg, store, broker
         self.master_fn, self.llm, self.channel = master_fn, llm, channel
         self.log, self.now, self.notifier = log, now, notifier
@@ -174,6 +192,11 @@ class BtstStrategy:
         self.rec_candle_tries = {}          # job_id -> saves put off for Angel's candles
         self.rec_backfill_at = {}           # job_id -> clock of its last gap check (none yet: at once)
         self.sess_low = {}                  # job_id -> (session date, lowest price, epoch ms) - the top-up rule
+        self.quotes_fn = quotes             # [contracts] -> {token: ltp}: the expiry hedge's strikes, one call a batch
+        self.rec_extra, self.hedge_extra = [], []   # the websocket's contracts besides the open job's
+        self.hedging = False                # an expiry hedge open in market hours (1 s passes)
+        self.last_hedge_check = 0.0
+        self.last_hedge_store = 0.0
         if self.prices is not None and self.recorder is not None:
             self.prices.on_tick = self._on_tick
         self.health = {}                # the runner's view: session, websocket, reader, holidays
@@ -479,6 +502,8 @@ class BtstStrategy:
                   + (f"; {len(buy['legs'])} orders - above the freeze quantity" if buy.get("legs") else "")
                   + f"); target {target:.2f} = {mult:g} x the signal's price", jid, True, "entry", "TRADE")
         self._place_target(self.store.get_job(jid), target, "target")
+        if self._hedge_due(self.store.get_job(jid)):
+            self._hedge_enter(self.store.get_job(jid))
 
     def _size(self, c, ltp):
         """(lots, why). trade_amount (Rs 20,000) + amount_tolerance_pct (10%),
@@ -671,13 +696,12 @@ class BtstStrategy:
         limit = lim > 0 and pnl_pct >= -first - 1e-9 and not job.get("limit_topup") and not expiry  # down 30% at most
         fl = self.c("floor_target_pct", 10.0)
         if expiry:
-            e1, e2 = self._topup_levels(job)
+            e = self._topup_levels(job)[1]
             ep = self.c("expiry_target_pct", 5.0)
             self._say(f"session open: {ltp:.2f} vs the buy {base:.2f} = {pnl_pct:+.1f}%. {job['contract']['symbol']} "
-                      f"expires today - LIMIT BUYs now: {self.c('topup_first_pct', 50.0):g}% at -{e1:g}% "
-                      f"({base * (1 - e1 / 100):.2f}), the other {100 - float(self.c('topup_first_pct', 50.0)):g}% at "
-                      f"-{e2:g}% ({base * (1 - e2 / 100):.2f}); after each fill the target = the new average + {ep:g}% "
-                      f"(no cut, no trailing); the target filled first, every limit buy left is cancelled; out at "
+                      f"expires today - one LIMIT BUY now: {float(self.c('expiry_topup_pct', 100.0)):g}% at -{e:g}% "
+                      f"({base * (1 - e / 100):.2f}); filled, the target = the new average + {ep:g}% (no cut, no "
+                      f"trailing); the target filled first, the limit buy is cancelled; out at "
                       f"{self.c('exit_at', '15:30')} if not hit", jid, True, "decision")
         else:
             self._say(f"session open: {ltp:.2f} vs the buy {base:.2f} = {pnl_pct:+.1f}%. Watching live: at -{first:g}% "
@@ -727,32 +751,27 @@ class BtstStrategy:
               the new average + 10% (there trailing stops)
           after that, reaches -50%                  -> add the other 50%;
               target = the new average + 10% (trailing ends)
-        The option's expiry day (owner, 14 Nov 2026): -60% and -87% instead,
-        each a limit buy placed at the open (_expiry_limits) - at market only
-        if it was refused; the target after each the new average + 5%.
+        The option's expiry day (owner, 26 Nov 2026): one level instead,
+        -87% for 100%, a limit buy placed at the open (_expiry_limits) - at
+        market only if it was refused; the target then the new average + 5%.
         True if it acted this pass."""
         if not ltp or job.get("status") != "open":
             return False
         base = float(job["position"]["entry_price"])
         low, low_ms = self._session_low(job, ltp)
         done = float(job.get("topped_pct") or 0.0)
-        first, second = self._topup_levels(job)    # the option's expiry day: -60% / -87%
+        first, second = self._topup_levels(job)    # the option's expiry day: -87% (both)
         half = float(self.c("topup_first_pct", 50.0))
         limit = bool((job.get("limit_topup") or {}).get("ok"))  # the other 50% rests as a limit buy (at -53%)
         expiry = self._expiry_day(job)
         did = {u.get("step") for u in job.get("topups") or []}
 
         def step_for(loss):
-            if expiry:                          # each level is its limit buy's; at market only if that was refused
-                a = (job.get("limit_topup") or {}).get("ok") or bool(did & {"first", "full", "limit"})
-                b = (job.get("limit_topup2") or {}).get("ok") or bool(did & {"second", "full", "limit2"})
-                if not a and not b and loss >= second:
-                    return 100.0, "full"
-                if not a and loss >= first:
-                    return half, "first"
-                if a and not b and loss >= second:
-                    return 100.0 - half, "second"
-                return None
+            if expiry:                          # one level, its limit buy's; at market only if that was refused
+                placed = any((job.get(k) or {}).get("ok") for k in LIMIT_KEYS)
+                if placed or did & {"first", "second", "full", "limit", "limit2"}:
+                    return None
+                return (float(self.c("expiry_topup_pct", 100.0)), "full") if loss >= second else None
             if limit:
                 firsted = any(u.get("step") in ("first", "full") for u in job.get("topups") or [])
                 return (half, "first") if not firsted and loss >= first else None
@@ -790,23 +809,20 @@ class BtstStrategy:
         return str((job.get("contract") or {}).get("expiry_date") or "") == self.now().date().isoformat()
 
     def _expiry_limits(self, job):
-        """The option's expiry day, at the open (owner, 14 Nov 2026): both top-ups
-        as resting LIMIT BUYs - topup_first_pct (50%) at -60%, the rest at -87%.
-        One refused: that level is bought at market when the price is there
-        (_topup_rules). Every one left is cancelled at the exit or the close."""
-        e1, e2 = self._topup_levels(job)
-        half = float(self.c("topup_first_pct", 50.0))
-        for key, lim, pct in (("limit_topup", e1, half), ("limit_topup2", e2, 100.0 - half)):
-            if not job.get(key):
-                self._place_limit_topup(job, key, lim, pct)
-                job = self.store.get_job(job["job_id"]) or job
+        """The option's expiry day, at the open (owner, 26 Nov 2026): the one
+        top-up as a resting LIMIT BUY - expiry_topup_pct (100%) at
+        expiry_topup_loss_pct (-87%). Refused: bought at market when the price
+        is there (_topup_rules). Cancelled at the exit or when the target fills."""
+        if not job.get("limit_topup"):
+            self._place_limit_topup(job, "limit_topup", self._topup_levels(job)[1],
+                                    float(self.c("expiry_topup_pct", 100.0)))
 
     def _topup_levels(self, job):
-        """(first, second) loss % that top up: -30% / -50%, on the option's
-        expiry day expiry_topup_first_loss_pct (60) / expiry_topup_second_loss_pct (87)."""
+        """(first, second) loss % that top up: -30% / -50%; on the option's
+        expiry day one level, expiry_topup_loss_pct (87), as both."""
         if self._expiry_day(job):
-            return (float(self.c("expiry_topup_first_loss_pct", 60.0)),
-                    float(self.c("expiry_topup_second_loss_pct", 87.0)))
+            e = float(self.c("expiry_topup_loss_pct", 87.0))
+            return e, e
         return float(self.c("topup_first_loss_pct", 30.0)), float(self.c("topup_second_loss_pct", 50.0))
 
     def _cut_pct(self):
@@ -981,8 +997,8 @@ class BtstStrategy:
         """The other 50% (x) as a resting LIMIT BUY at limit_topup_loss_pct (53%)
         below the first buy: the most lots within x + topup_tolerance_pct
         (10%) at that price, at least 1. Refused: the -50% buy stands.
-        The option's expiry day: one for each top-up, kept under `key`
-        (limit_topup at -60%, limit_topup2 at -87% - _expiry_limits)."""
+        The option's expiry day: the one top-up, -87% for 100% (owner, 26 Nov
+        2026 - _expiry_limits)."""
         jid, c, pos = job["job_id"], job["contract"], job["position"]
         base, lot = float(pos["entry_price"]), int(c["lot_size"])
         first_amount = base * int(pos["entry_qty"])
@@ -1418,8 +1434,7 @@ class BtstStrategy:
             rec_map.setdefault(r["token"], []).append(j["job_id"])
             self._backfill_gaps(j)
         self.rec_map = rec_map
-        if self.prices is not None:
-            self.prices.set_extra([j["contract"] for j in live if j.get("contract")])
+        self.rec_extra = [j["contract"] for j in live if j.get("contract")]
 
     def _window_minutes(self, start, end):
         """Every minute (epoch ms of its start) the market traded between start and end."""
@@ -2035,6 +2050,375 @@ class BtstStrategy:
                   f"({metrics['pnl_pct']:+.1f}% of Rs {inv:,.0f}, charges Rs {cost:,.0f})", jid, True,
                   "close", "TRADE")
 
+    # ── the expiry hedge (owner, 26 Nov 2026 - btst/hedge.py) ───────────────
+    def _hedge_due(self, job):
+        """The BTST's option expires on the next session: the other side's hedge goes in with it."""
+        c = (job or {}).get("contract") or {}
+        if not self.c("hedge_enabled", True) or not c.get("expiry_date") or job.get("hedge") or not job.get("position"):
+            return False
+        nxt = self._next_session(datetime.fromisoformat(job["trade_date"]).date())
+        return c["expiry_date"] == nxt.isoformat()
+
+    def _hedge_save(self, jid, h):
+        self.store.update_job(jid, set_={"hedge": h})
+
+    def _hedge_enter(self, job):
+        """Right after the BTST buy: the cheapest other-side option in the band, the most
+        lots within 10% + 2.5% of what the BTST cost, at market; then its 20 x target.
+        Never stops the BTST: every failure is said and kept on the job (hedge)."""
+        jid, c, pos = job["job_id"], job["contract"], job["position"]
+        side = H.other_side(c["side"])
+        lo, hi = H.price_band(self.c("hedge_price_range"), c["index"])
+        ext = float(self.c("hedge_range_extend", 5.0))
+        pct, extra = float(self.c("hedge_amount_pct", 10.0)), float(self.c("hedge_amount_extra_pct", 2.5))
+        invested = float(pos["entry_price"]) * int(pos["entry_qty"])
+        h = {"status": "looking", "at": self._ts(), "mode": self.broker.mode, "index": c["index"], "side": side,
+             "expiry_date": c["expiry_date"], "band": [lo, hi], "extend": ext, "btst_symbol": c["symbol"],
+             "btst_side": c["side"], "btst_invested": round(invested, 2), "orders": [], "target_history": []}
+        what = f"{c['index']} {side} expiring {c['expiry_date']}"
+
+        def skip(why, level="WARN"):
+            h.update(status="skipped", reason=why, closed_at=self._ts())
+            self._hedge_save(jid, h)
+            self._say(f"expiry hedge ({what}) not bought - {why}", jid, True, "hedge", level)
+
+        try:
+            if self.quotes_fn is None:
+                return skip("no quote source for the other side's strikes")
+            cands = H.chain(self.master_fn(), c["index"], side, c["expiry_date"])
+            if not cands:
+                return skip(f"no {side} of that expiry in the scrip master")
+            ltps = {str(k): v for k, v in (self.quotes_fn(cands) or {}).items()}
+            hc, ltp, band, extended = H.pick(cands, ltps, lo, hi, ext)
+            near = sorted((float(ltps[x["token"]]), x["strike"]) for x in cands if ltps.get(x["token"])
+                          and lo - 1e-9 <= float(ltps[x["token"]]) <= hi + ext + 1e-9)
+            h.update(strikes=len(cands), priced=sum(1 for x in cands if ltps.get(x["token"])),
+                     in_band=[{"strike": k, "ltp": p} for p, k in near[:8]])
+            if hc is None:
+                return skip(f"none of the {len(cands)} {side} strikes ({h['priced']} priced) is between Rs {lo:g} and "
+                            f"Rs {hi:g}, nor up to Rs {hi + ext:g}")
+            n, amount, cap, per_lot = H.size(invested, ltp, hc["lot_size"], pct, extra)
+            h.update(contract=hc, ltp_at_pick=ltp, band_used=list(band), extended=extended,
+                     budget={"pct": pct, "extra_pct": extra, "amount": round(amount, 2), "cap": round(cap, 2),
+                             "per_lot": round(per_lot, 2), "lots": n})
+            if n < 1:
+                return skip(f"{hc['symbol']} @ {ltp:g}: one lot ({hc['lot_size']} x {ltp:g} = Rs {per_lot:,.0f}) is "
+                            f"above Rs {cap:,.0f} ({pct + extra:g}% of the BTST's Rs {invested:,.0f})")
+        except Exception as e:
+            self._log("hedge", f"{jid}: {e!r}\n{traceback.format_exc()}", "ERROR")
+            return skip(f"error while choosing the strike: {e!r}", "ERROR")
+        qty = n * int(hc["lot_size"])
+        self._log("hedge", f"{hc['symbol']} @ {ltp:g}: the cheapest {side} within Rs {band[0]:g}-{band[1]:g}"
+                           + (f" (none within Rs {lo:g}-{hi:g}: the band raised {ext:g})" if extended else "")
+                           + f" - {n} lot(s) = {qty} qty, ~Rs {qty * ltp:,.0f} (the most within Rs {cap:,.0f})", "TRADE")
+        self._log("order", f"BUY {hc['symbol']} x{qty} at market (expiry hedge)", "TRADE")
+        buy = self.broker.buy_market(hc, qty)
+        buy.update(kind="hedge_buy", at=self._ts())
+        h["orders"].append(buy)
+        if not buy.get("ok"):
+            h.update(status="failed", reason=f"buy not filled: {buy.get('error')}", closed_at=self._ts())
+            self._hedge_save(jid, h)
+            self._say(f"expiry hedge BUY {hc['symbol']} x{qty} not filled - {buy.get('error')}", jid, True, "hedge",
+                      "ERROR")
+            return
+        q, px = int(buy["filled"]), float(buy["avg_price"])
+        mult = float(self.c("hedge_target_mult", 20.0))
+        target = tick_round(px * mult, hc["tick"], up=True)
+        h.update(status="open", position={"qty": q, "avg_price": round(px, 2), "invested": round(px * q, 2),
+                                          "entry_at": buy["at"]},
+                 target_price=target, target_mult=mult, last_ltp=px, last_ltp_at=buy["at"],
+                 ltp_high=px, ltp_low=px, target_tries=0)
+        self._hedge_save(jid, h)
+        self._say(f"EXPIRY HEDGE BOUGHT {hc['symbol']} x{q} @ {px:.2f} (Rs {px * q:,.0f}) - the {side} against the "
+                  f"{c['side']} BTST, the cheapest within Rs {band[0]:g}-{band[1]:g}"
+                  + (" (band raised)" if extended else "") + f", {pct:g}-{pct + extra:g}% of its Rs {invested:,.0f}; "
+                  f"target {target:.2f} = {mult:g} x; out at {self.c('exit_at', '15:30')} on {c['expiry_date']} "
+                  f"if not hit", jid, True, "hedge", "TRADE")
+        try:
+            self._hedge_target(jid, h)
+        except Exception as e:                  # bought: the pass tries the target again
+            self._log("hedge", f"{jid}: target not placed ({e!r}) - tried again shortly", "ERROR")
+
+    def _hedge_target(self, jid, h, why="target"):
+        """The hedge's target as a LIMIT DAY sell. Refused (above the upper circuit -
+        it moves through the day): tried again every hedge_target_retry_sec (300)."""
+        hc, q, tp = h["contract"], int(h["position"]["qty"]), float(h["target_price"])
+        tries = int(h.get("target_tries") or 0) + 1
+        self._log("order", f"SELL {hc['symbol']} x{q} LIMIT {tp:.2f} DAY (hedge {why}, try {tries})", "TRADE")
+        o = self.broker.place_limit_sell(hc, q, tp)
+        o.update(kind="hedge_target", at=self._ts(), price=tp)
+        h["orders"] = list(h.get("orders") or []) + [o]
+        h["target_history"] = list(h.get("target_history") or []) + [
+            {"at": o["at"], "kind": why, "price": tp, "ok": bool(o.get("ok")), "status": o.get("status"),
+             "error": o.get("error"), "order_id": o.get("order_id")}]
+        h.update(target_order=o, target_tries=tries, target_try_at=o["at"], target_last_status=o.get("status"))
+        self._hedge_save(jid, h)
+        wait = float(self.c("hedge_target_retry_sec", 300))
+        if o.get("ok"):
+            self._say(f"hedge target SELL {hc['symbol']} x{q} @ {tp:.2f} placed ({o.get('order_id')}, "
+                      f"{o.get('status')}" + (f", try {tries}" if tries > 1 else "") + ")", jid, tries > 1, "hedge",
+                      "TRADE")
+        else:
+            self._say(f"hedge target {hc['symbol']} @ {tp:.2f} refused ({o.get('error')}) - above the upper circuit? "
+                      f"Tried again every {wait / 60:g} min until it is placed; sold at market if the price reaches "
+                      f"{tp:.2f} meanwhile", jid, tries == 1, "hedge", "WARN")
+
+    def _hedges(self):
+        """Every open expiry hedge of this mode, every pass: its price, target, retries and exit."""
+        try:
+            jobs = self.store.hedge_jobs()
+        except Exception as e:
+            self._log("hedge", f"open hedges unreadable: {e!r}", "WARN")
+            return
+        mine = [j for j in jobs if j["hedge"].get("mode") == self.broker.mode and j["hedge"].get("contract")]
+        self.hedge_extra = [j["hedge"]["contract"] for j in mine]
+        self.hedging = bool(mine) and self._market_open(self.now())
+        for j in mine:
+            try:
+                self._hedge_manage(j)
+            except Exception as e:
+                self._log("hedge", f"{j['job_id']}: {e!r}\n{traceback.format_exc()}", "ERROR")
+
+    def _hedge_price(self, h):
+        """Its own price - never through the open BTST's watch (btst/ticks.py side_price)."""
+        if self.prices is not None and hasattr(self.prices, "side_price"):
+            return self.prices.side_price(h["contract"])
+        return self.broker.ltp(h["contract"])
+
+    def _hedge_manage(self, job):
+        jid, h = job["job_id"], dict(job["hedge"])
+        now, today = self.now(), self.now().date().isoformat()
+        xd = h["expiry_date"]
+        if not self._market_open(now):
+            if today > xd or (today == xd and _secs(now) >= _hm(self.c("market_close", "15:45"))):
+                self._hedge_expired(job, h)
+            return
+        ltp = self._hedge_price(h)
+        if ltp:
+            hi, lo = max(float(h.get("ltp_high") or ltp), ltp), min(float(h.get("ltp_low") or ltp), ltp)
+            moved = hi != h.get("ltp_high") or lo != h.get("ltp_low")
+            h.update(last_ltp=ltp, last_ltp_at=self._ts(), ltp_high=hi, ltp_low=lo)
+            if moved or time.time() - self.last_hedge_store >= float(self.c("ltp_store_sec", 5)):
+                self.last_hedge_store = time.time()
+                self._hedge_save(jid, h)
+        tp = float(h["target_price"])
+        to = h.get("target_order") or {}
+        resting = bool(to.get("ok")) and not to.get("final")
+        if resting and str(to.get("at") or "")[:10] < today:
+            # a DAY order of an earlier session: the exchange cancelled it at that close
+            h["target_order"] = to = dict(to, final=True, status="expired")
+            h["target_last_status"] = "expired"
+            resting = False
+            self._hedge_save(jid, h)
+            self._log("hedge", f"{jid}: the hedge target {to.get('order_id')} of {str(to.get('at'))[:10]} died at "
+                               f"that close (a DAY order) - placing it again")
+        touched = bool(ltp and ltp >= tp)
+        if resting and (self.broker.mode == "paper" or touched
+                        or time.time() - self.last_hedge_check >= float(self.c("order_poll_sec", 3))):
+            self.last_hedge_check = time.time()
+            st = self.broker.order_state(to)
+            if st and st["status"] == "complete":
+                self._hedge_close(job, h, "target", st["avg"] or tp, None)
+                return
+            if st and st["final"]:
+                h["target_order"] = to = dict(to, final=True, status=st["status"], text=st.get("text"))
+                h["target_last_status"] = st["status"]
+                resting = False
+                if st.get("filled"):
+                    sold = h.get("exit_sold") or {}
+                    n = int(sold.get("qty") or 0) + int(st["filled"])
+                    h["exit_sold"] = {"qty": n, "value": round(float(sold.get("value") or 0)
+                                                               + float(st["avg"] or tp) * int(st["filled"]), 4)}
+                self._hedge_save(jid, h)
+                self._say(f"hedge target {to.get('order_id')} is {st['status']}"
+                          + (f" ({st['text']})" if st.get("text") else "")
+                          + f" - placed again within {float(self.c('hedge_target_retry_sec', 300)) / 60:g} min",
+                          jid, False, "hedge", "WARN")
+            elif st and st["status"] != h.get("target_last_status"):
+                h["target_last_status"] = st["status"]
+                self._hedge_save(jid, h)
+        if today > xd or (today == xd and _secs(now) >= _hm(self.c("exit_at", "15:30"))):
+            self._hedge_exit(job, h, "time_exit" if today == xd else "overdue_exit")
+            return
+        if not resting and touched:
+            self._log("hedge", f"{h['contract']['symbol']} at {ltp} reached the target {tp:.2f} with no order at the "
+                               f"exchange - selling at market", "TRADE")
+            self._hedge_exit(job, h, "target (watched)")
+            return
+        if not resting:
+            last = h.get("target_try_at")
+            wait = float(self.c("hedge_target_retry_sec", 300))
+            if not last or (now - datetime.fromisoformat(last)).total_seconds() >= wait \
+                    or str(last)[:10] < today:
+                self._hedge_target(jid, h, "target_retry" if h.get("target_tries") else "target")
+
+    def _hedge_exit(self, job, h, reason):
+        """The target cancelled (never two sells), then what is held sold at market."""
+        jid, hc, today = job["job_id"], h["contract"], self.now().date().isoformat()
+        sold = h.get("exit_sold") or {}
+        q = int(h["position"]["qty"]) - int(sold.get("qty") or 0)
+        to = h.get("target_order") or {}
+        if to.get("ok") and not to.get("final") and str(to.get("at") or "")[:10] == today:
+            st = self.broker.cancel(to)
+            h["orders"] = list(h.get("orders") or []) + [{"kind": "hedge_target_cancel", "at": self._ts(),
+                                                          "order_id": to.get("order_id"), "state": st}]
+            if st and st["status"] == "complete":
+                self._hedge_close(job, h, "target", st["avg"] or h["target_price"], None)
+                return
+            if not st or not st["final"]:
+                self._hedge_save(jid, h)
+                self._say(f"hedge target {to.get('order_id')} did not confirm cancelled "
+                          f"({(st or {}).get('status')}) - nothing sold (never two sells); tried again next pass",
+                          jid, True, "hedge", "ERROR")
+                return
+            h["target_order"] = dict(to, final=True, status=st["status"])
+            if st.get("filled"):
+                f = int(st["filled"])
+                q -= f
+                n = int(sold.get("qty") or 0) + f
+                sold = h["exit_sold"] = {"qty": n, "value": round(float(sold.get("value") or 0)
+                                                                  + float(st["avg"] or h["target_price"]) * f, 4)}
+        held = self.broker.net_qty(hc)
+        if held is not None and held < q:
+            self._say(f"the account holds {held} of {hc['symbol']}, the hedge {q} - selling {max(0, held)}",
+                      jid, True, "hedge", "WARN")
+            q = max(0, held)
+        if q <= 0:
+            px = float(sold["value"]) / int(sold["qty"]) if sold.get("qty") else float(h.get("last_ltp") or 0.0)
+            self._hedge_close(job, h, f"{reason} (nothing left at the broker)", px, None)
+            return
+        self._log("order", f"SELL {hc['symbol']} x{q} at market (hedge {reason})", "TRADE")
+        sell = self.broker.sell_market(hc, q)
+        sell.update(kind="hedge_exit", at=self._ts(), reason=reason)
+        h["orders"] = list(h.get("orders") or []) + [sell]
+        if not sell.get("ok"):
+            n = int(h.get("exit_failures") or 0) + 1
+            h["exit_failures"] = n
+            self._hedge_save(jid, h)
+            self._say(f"hedge EXIT SELL {hc['symbol']} x{q} not filled ({sell.get('error')}) - retrying every pass; "
+                      f"check the Angel app", jid, n == 1, "hedge", "ERROR")
+            return
+        f, px = int(sell["filled"]), float(sell["avg_price"])
+        if sold.get("qty"):
+            px = (float(sold["value"]) + px * f) / (int(sold["qty"]) + f)
+        if f < q:
+            n = int(sold.get("qty") or 0) + f
+            h["exit_sold"] = {"qty": n, "value": round(px * n, 4)}
+            self._hedge_save(jid, h)
+            self._say(f"hedge EXIT SELL {hc['symbol']}: {f} of {q} sold @ {float(sell['avg_price']):.2f} - the other "
+                      f"{q - f} on the next pass", jid, True, "hedge", "WARN")
+            return
+        self._hedge_close(job, h, reason, px, sell)
+
+    def _hedge_close(self, job, h, reason, exit_px, sell, review=False):
+        jid, hc, pos = job["job_id"], h["contract"], h["position"]
+        q, avg, inv = int(pos["qty"]), float(pos["avg_price"]), float(pos["invested"])
+        orders = list(h.get("orders") or [])
+        if reason == "target" and exit_px:
+            orders.append({"side": "SELL", "filled": q - int((h.get("exit_sold") or {}).get("qty") or 0),
+                           "avg_price": exit_px, "legs": (h.get("target_order") or {}).get("legs")})
+        gross = (float(exit_px) - avg) * q
+        cost = self._cost(orders)
+        net = gross - cost
+        hi = max(float(h.get("ltp_high") or avg), float(exit_px or 0))
+        lo = min(float(h.get("ltp_low") or avg), float(exit_px)) if exit_px else float(h.get("ltp_low") or avg)
+        res = {"closed_at": self._ts(), "exit_reason": reason, "exit_price": round(float(exit_px), 2), "qty": q,
+               "avg_price": round(avg, 2), "invested": round(inv, 2), "gross_pnl": round(gross, 2),
+               "charges": round(cost, 2), "net_pnl": round(net, 2),
+               "pnl_pct": round(100.0 * net / inv, 2) if inv else 0.0,
+               "times": round(float(exit_px) / avg, 2) if avg else None,
+               "target_price": h.get("target_price"), "target_hit": reason.startswith("target"),
+               "target_tries": int(h.get("target_tries") or 0), "max_ltp": hi, "min_ltp": lo,
+               "mode": h.get("mode"), "needs_review": review}
+        h.update(status="closed", result=res)
+        self._hedge_save(jid, h)
+        self._log("close", f"hedge metrics {jid}: " + ", ".join(f"{k}={v}" for k, v in res.items()))
+        self._say(f"HEDGE CLOSED {hc['symbol']} x{q} @ {float(exit_px):.2f} ({reason}) - net Rs {net:+,.0f} "
+                  f"({res['pnl_pct']:+.1f}% of Rs {inv:,.0f}, charges Rs {cost:,.0f})", jid, True, "hedge",
+                  "ERROR" if review else "TRADE")
+
+    def _hedge_expired(self, job, h):
+        """Still open after its expiry day's close (the desk was down at the exit):
+        the exchange settles it - closed at the last price seen, to be checked."""
+        self._hedge_close(job, h, "expired (not sold - check the Angel app)", float(h.get("last_ltp") or 0.0), None,
+                          review=True)
+
+    def hedge_exit_now(self, job, reason):
+        """Sell an open hedge at market now (a switch away from live). True if closed."""
+        if not self._market_open(self.now()):
+            return False
+        self._hedge_exit(job, dict(job["hedge"]), reason)
+        j = self.store.get_job(job["job_id"]) or {}
+        return (j.get("hedge") or {}).get("status") == "closed"
+
+    def adopt_hedges(self):
+        """After a start or a switch back: the paper broker takes the open hedges of its mode back."""
+        if not hasattr(self.broker, "adopt_hedge"):
+            return
+        try:
+            for j in self.store.hedge_jobs():
+                if j["hedge"].get("mode") == self.broker.mode:
+                    self.broker.adopt_hedge(j)
+        except Exception as e:
+            self._log("hedge", f"open hedges not adopted: {e!r}", "WARN")
+
+    def hedge_row(self, job):
+        """A job's hedge for the page: what was bought, its target, and its P&L now or at the close."""
+        h = job.get("hedge") or {}
+        hc, p, r = h.get("contract") or {}, h.get("position") or {}, h.get("result") or {}
+        ltp = h.get("last_ltp")
+        live = (round((float(ltp) - float(p["avg_price"])) * int(p["qty"]), 2)
+                if h.get("status") == "open" and ltp and p.get("qty") else None)
+        to = h.get("target_order") or {}
+        return {"job_id": job.get("job_id"), "trade_date": job.get("trade_date"), "mode": h.get("mode"),
+                "status": h.get("status"), "reason": h.get("reason"), "index": h.get("index"), "side": h.get("side"),
+                "btst_symbol": h.get("btst_symbol"), "btst_side": h.get("btst_side"),
+                "btst_invested": h.get("btst_invested"), "expiry_date": h.get("expiry_date"),
+                "symbol": hc.get("symbol"), "strike": hc.get("strike"), "lot_size": hc.get("lot_size"),
+                "band": h.get("band"), "band_used": h.get("band_used"), "extended": h.get("extended"),
+                "in_band": h.get("in_band"), "budget": h.get("budget"), "ltp_at_pick": h.get("ltp_at_pick"),
+                "qty": p.get("qty"), "avg_price": p.get("avg_price"), "invested": p.get("invested"),
+                "entry_at": p.get("entry_at"), "target_price": h.get("target_price"),
+                "target_mult": h.get("target_mult"), "target_tries": h.get("target_tries"),
+                "target_status": ("placed - " + str(h.get("target_last_status") or "open")) if to.get("ok")
+                and not to.get("final") else ("refused - retrying" if h.get("status") == "open" else
+                                             h.get("target_last_status")),
+                "target_error": (h.get("target_history") or [{}])[-1].get("error"),
+                "last_ltp": ltp, "last_ltp_at": h.get("last_ltp_at"), "ltp_high": h.get("ltp_high"),
+                "ltp_low": h.get("ltp_low"), "live_pnl": live,
+                "live_pct": round(100.0 * live / float(p["invested"]), 2) if live is not None and p.get("invested")
+                else None, "result": r or None}
+
+    def pair(self, open_job, jobs):
+        """The BTST and its expiry hedge side by side, with the P&L of both and the total -
+        the page's top on the entry day and the expiry day (owner, 26 Nov 2026)."""
+        today = self.now().date().isoformat()
+        cand = [x for x in ([open_job] if open_job else []) + list(jobs) if x and x.get("hedge")
+                and (x["hedge"].get("contract") or x["hedge"].get("status") == "skipped")]
+        j = next((x for x in cand if x.get("status") == "open" or x["hedge"].get("status") == "open"
+                  or today in (x.get("trade_date"), x["hedge"].get("expiry_date"))), None)
+        if j is None:
+            return None
+        p, r = j.get("position") or {}, j.get("result") or {}
+        if j.get("status") == "closed":
+            b_pnl, b_state = r.get("net_pnl"), "closed"
+        elif j.get("last_ltp") and p.get("qty"):
+            b_pnl, b_state = round((float(j["last_ltp"]) - float(p["avg_price"])) * int(p["qty"]), 2), "open"
+        else:
+            b_pnl, b_state = None, j.get("status")
+        hr = self.hedge_row(j)
+        h_pnl = (hr["result"] or {}).get("net_pnl") if hr["status"] == "closed" else hr["live_pnl"]
+        parts = [x for x in (b_pnl, h_pnl) if x is not None]
+        return {"job_id": j["job_id"], "trade_date": j.get("trade_date"), "expiry_date": hr["expiry_date"],
+                "expiry_today": hr["expiry_date"] == today, "btst": {
+                    "symbol": (j.get("contract") or {}).get("symbol"), "side": (j.get("contract") or {}).get("side"),
+                    "state": b_state, "qty": p.get("qty"), "avg_price": p.get("avg_price"),
+                    "invested": p.get("invested"), "last_ltp": j.get("last_ltp"),
+                    "exit_price": r.get("exit_price"), "target_price": j.get("target_price"), "pnl": b_pnl,
+                    "net": j.get("status") == "closed"},
+                "hedge": dict(hr, pnl=h_pnl), "total": round(sum(parts), 2) if parts else None,
+                "invested": round(float(p.get("invested") or 0) + float(hr.get("invested") or 0), 2)}
+
     # ── mode switches (btst/modes.py) ──────────────────────────────────────
     def park(self, job, why):
         """An open paper trade set aside by a switch to live: its position,
@@ -2101,6 +2485,7 @@ class BtstStrategy:
                           f"selling it again, then that signal", j["job_id"], True, "resume", "WARN")
         else:
             self._log("resume", "no open trade to resume")
+        self.adopt_hedges()
         today = self.now().date().isoformat()
         for x in self.store.recent_jobs(5):     # sold for a signal, stopped before it went in
             req = x.get("exit_requested") or {}
@@ -2153,8 +2538,10 @@ class BtstStrategy:
                                     f"{self.c('scan_end', '15:30')})")
             self._pending_entry()
             self._limit_leftovers()
+            self._hedges()
             self._recording_pass()
             if self.prices is not None:
+                self.prices.set_extra(list(self.rec_extra) + list(self.hedge_extra))
                 if not self.managing:
                     self.prices.release()       # no open trade: the socket keeps only what is recorded
                 if self._market_open(self.now()) and (self.managing or self.prices.extra):
@@ -2165,19 +2552,22 @@ class BtstStrategy:
             self._log("manage", f"error: {e!r}\n{traceback.format_exc()}", "ERROR")
 
     def wait_sec(self):
-        """Seconds to the next pass: manage_poll_sec (1) while a trade is open in
-        market hours, poll_sec (3) otherwise."""
-        return float(self.c("manage_poll_sec", 1) if self.managing else self.c("poll_sec", 3))
+        """Seconds to the next pass: manage_poll_sec (1) while a trade or an expiry
+        hedge is open in market hours, poll_sec (3) otherwise."""
+        return float(self.c("manage_poll_sec", 1) if self.managing or self.hedging else self.c("poll_sec", 3))
 
     def status(self):
         j = self.store.open_job()
+        jobs = self.store.recent_jobs(20)
         return {"now": self.now().isoformat(timespec="seconds"), "mode": self.broker.mode,
                 "market": SP.phase(self.cfg, self.now()),
                 "special_sessions": SP.upcoming(self.cfg, self.now().date()),
                 "note": self.status_note,
                 "window": f"{self.c('scan_start', '15:15')}-{self.c('scan_end', '15:30')}",
                 "gift_live": dict(self.gift_rec.live) if self.gift_rec is not None else None,
-                "open_job": _no_channel(j), "jobs": [_no_channel(x) for x in self.store.recent_jobs(20)],
+                "open_job": _no_channel(j), "jobs": [_no_channel(x) for x in jobs],
+                "hedges": [self.hedge_row(x) for x in jobs if x.get("hedge")],
+                "pair": self.pair(j, jobs),
                 "messages": [{k: v for k, v in m.items() if k != "channel"} for m in self.store.recent_messages(20)],
                 "price": self.prices.state() if self.prices is not None else None,
                 "health": dict(self.health),

@@ -36,28 +36,55 @@ def summary(jobs, mode=None):
         "charges": round(sum(float(j["result"].get("charges") or 0) for j in closed), 2),
         "open_or_failed": sum(1 for j in jobs if (mode is None or j.get("mode") == mode)
                               and j.get("status") not in ("closed",)),
+        **hedge_summary(jobs, mode, round(sum(nets), 2)),
     }
+
+
+def _hedges_closed(jobs, mode=None):
+    """The closed expiry hedges (owner, 26 Nov 2026) of one mode: (job, hedge, its result)."""
+    out = []
+    for j in jobs:
+        h = j.get("hedge") or {}
+        if h.get("status") == "closed" and h.get("result") and (mode is None or h.get("mode") == mode):
+            out.append((j, h, h["result"]))
+    return out
+
+
+def hedge_summary(jobs, mode=None, btst_net=0.0):
+    """The expiry hedges' totals, apart from the BTSTs' - and both together."""
+    hs = _hedges_closed(jobs, mode)
+    nets = [float(r.get("net_pnl") or 0) for _, _, r in hs]
+    return {"hedges": len(hs), "hedge_net": round(sum(nets), 2),
+            "hedge_wins": sum(1 for x in nets if x > 0), "hedge_target_hits": sum(1 for _, _, r in hs if r.get("target_hit")),
+            "hedge_invested": round(sum(float(r.get("invested") or 0) for _, _, r in hs), 2),
+            "hedge_charges": round(sum(float(r.get("charges") or 0) for _, _, r in hs), 2),
+            "hedge_skipped": sum(1 for j in jobs if (j.get("hedge") or {}).get("status") in ("skipped", "failed")
+                                 and (mode is None or (j.get("hedge") or {}).get("mode") == mode)),
+            "with_hedges_net": round(float(btst_net) + sum(nets), 2)}
 
 
 def capital(jobs, principal, mode=None):
     """The principal through the closed trades of one mode, oldest first: each
     exit adds its net P&L (the trade size stays the same - no compounding)."""
-    closed = [j for j in jobs if j.get("status") == "closed" and j.get("result")
+    closed = [(j, j["result"], None) for j in jobs if j.get("status") == "closed" and j.get("result")
               and (mode is None or j.get("mode") == mode)]
-    closed.sort(key=lambda j: (j["result"].get("closed_at") or "", j.get("created_at") or ""))
+    closed += [(j, r, h) for j, h, r in _hedges_closed(jobs, mode)]     # an expiry hedge's net is money too
+    closed.sort(key=lambda x: (x[1].get("closed_at") or "", x[0].get("created_at") or ""))
     principal = float(principal or 0)
     eq, peak, dd, dd_pct, curve = principal, principal, 0.0, 0.0, []
-    for j in closed:
-        r = j["result"]
+    for j, r, h in closed:
         net = float(r.get("net_pnl") or 0)
         eq += net
         peak = max(peak, eq)
         if peak - eq > dd:
             dd, dd_pct = peak - eq, (100.0 * (peak - eq) / peak if peak else 0.0)
-        s = j.get("signal") or {}
+        s, hc = j.get("signal") or {}, (h or {}).get("contract") or {}
         curve.append({"at": r.get("closed_at"), "date": j.get("trade_date"), "job_id": j.get("job_id"),
-                      "trade": f"{s.get('indices', '')} {_g(s.get('strike_price'))} {s.get('side', '')}".strip(),
-                      "symbol": (j.get("contract") or {}).get("symbol"), "invested": r.get("invested"),
+                      "trade": (f"hedge {hc.get('index', '')} {_g(hc.get('strike'))} {hc.get('side', '')}".strip()
+                                if h else f"{s.get('indices', '')} {_g(s.get('strike_price'))} {s.get('side', '')}".strip()),
+                      "hedge": bool(h),
+                      "symbol": hc.get("symbol") if h else (j.get("contract") or {}).get("symbol"),
+                      "invested": r.get("invested"),
                       "net_pnl": round(net, 2), "pnl_pct": r.get("pnl_pct"), "exit_reason": r.get("exit_reason"),
                       "capital": round(eq, 2), "change_pct": round(100.0 * (eq - principal) / principal, 2)
                       if principal else None})
@@ -133,6 +160,15 @@ def by_day(jobs, quiet_days=()):
                        "basis": "while the trade was open (no recording" + ("; approximate around the top-ups)"
                                                                            if topped else ")")}
         row["extremes"] = ext
+        h = j.get("hedge") or {}
+        if h:
+            hp, hr = h.get("position") or {}, h.get("result") or {}
+            hl = (round((float(h["last_ltp"]) - float(hp["avg_price"])) * int(hp["qty"]), 2)
+                  if h.get("status") == "open" and h.get("last_ltp") and hp.get("qty") else None)
+            row["hedge"] = {"status": h.get("status"), "symbol": (h.get("contract") or {}).get("symbol"),
+                            "side": h.get("side"), "qty": hp.get("qty"), "avg_price": hp.get("avg_price"),
+                            "target": h.get("target_price"), "pnl": hr.get("net_pnl") if hr else hl,
+                            "exit_reason": hr.get("exit_reason"), "reason": h.get("reason")}
         row["topups"] = j.get("topups") or []
         row["missed_topups"] = j.get("missed_topups") or []
         gc, gn, gm = j.get("gift_close") or {}, j.get("gift_check") or {}, j.get("gift_target") or {}

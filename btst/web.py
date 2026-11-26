@@ -150,6 +150,7 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="histbody"></div>
   </div>
+  <div id="pair"></div>
   <h2>Open trade</h2><div id="open"></div>
   <h2>Capital</h2>
   <!-- its own row, not inside #capital: that is redrawn every 3 s, which would wipe a figure half typed -->
@@ -161,6 +162,7 @@ PAGE = r"""<!DOCTYPE html>
   <div id="capital"></div>
   <h2>Trades</h2><div class="tbl" id="days"></div>
   <h2>Top-ups</h2><div class="tbl" id="topups"></div>
+  <h2>Expiry hedges</h2><div class="tbl" id="hedges"></div>
   <h2>Statistics</h2><div id="stats"></div>
   <h2>System</h2><div id="sys"></div>
   <h2>Channel messages</h2><div id="msgs"></div>
@@ -196,14 +198,16 @@ let BUSY = false, LAST = null, EXITING = false;
 async function switchMode(to){
   const d = LAST || {}, j = d.open_job, parked = (d.parked || []).filter(x => x.mode === "paper")[0];
   const tr = x => x ? `${(x.contract || {}).symbol} x${(x.position || {}).qty} @ ${(x.position || {}).avg_price}` : "";
+  const liveHedge = (d.hedges || []).find(h => h.status === "open" && h.mode === "live");
   let exit = false;
   if (to === "live"){
     if (!confirm("Switch BTST to LIVE - real orders with real money?"
         + (j ? `\n\nThe open paper trade (${tr(j)}) is saved and parked: no longer managed, and it resumes when you switch back to PAPER.` : ""))) return;
-  } else if (j && j.mode === "live"){
-    const r = (d.days || []).find(x => x.job_id === j.job_id) || {};
-    if (!confirm(`A LIVE trade is open: ${tr(j)}, P&L ${rs(r.live_pnl)} (${pc(r.live_pct)}).\n\n`
-        + `OK = sell it at market now, then switch to PAPER.\nCancel = keep LIVE (no switch).`)) return;
+  } else if ((j && j.mode === "live") || liveHedge){
+    const r = j ? (d.days || []).find(x => x.job_id === j.job_id) || {} : {};
+    if (!confirm((j && j.mode === "live" ? `A LIVE trade is open: ${tr(j)}, P&L ${rs(r.live_pnl)} (${pc(r.live_pct)}).\n` : "")
+        + (liveHedge ? `A LIVE expiry hedge is open: ${liveHedge.symbol} x${liveHedge.qty} @ ${liveHedge.avg_price}, P&L ${rs(liveHedge.live_pnl)}.\n` : "")
+        + `\nOK = sell ${j && j.mode === "live" && liveHedge ? "both" : "it"} at market now, then switch to PAPER.\nCancel = keep LIVE (no switch).`)) return;
     exit = true;
   } else if (!confirm("Switch BTST to PAPER?" + (parked ? `\n\nThe parked paper trade (${tr(parked)}) resumes.` : ""))) return;
   BUSY = true; drawHead(d);
@@ -274,11 +278,16 @@ function bar(avg, now, target, low, tr, nowLabel){
 
 function plan(d, j, p){
   const R = d.rules || {}, base = p.entry_price, t = j.target_price, first = (p.entry_price || 0) * (p.entry_qty || 0);
-  // the option's expiry day as the next session: -53% / -87%, the target the average + 5% after each (owner, 14 Nov 2026)
+  // the option's expiry day as the next session: ONE limit buy, 100% at -87%; filled, the target the average + 5% (owner, 26 Nov 2026)
   const xd = (j.contract || {}).expiry_date, xp = !!xd && xd === (j.decision ? String(j.decision.at).slice(0, 10) : d.next_session);
-  const l1 = xp ? R.expiry_topup_first_loss_pct : R.topup_first_loss_pct, l2 = xp ? R.expiry_topup_second_loss_pct : R.topup_second_loss_pct;
+  const xl = R.expiry_topup_loss_pct, xq = R.expiry_topup_pct;
+  const l1 = xp ? xl : R.topup_first_loss_pct, l2 = xp ? xl : R.topup_second_loss_pct;
   const half = R.topup_first_pct, cut = R.target_cut_pct, fl = xp ? R.expiry_target_pct : R.floor_target_pct, lp = xp ? 0 : R.limit_topup_loss_pct;
-  const xRow = xp ? `<tr><td>Expiry day</td><td>${esc((j.contract || {}).symbol || "")} expires ${day(xd)}: LIMIT BUYs at the open - ${half}% at ${n2(base * (1 - l1 / 100))} (-${l1}%), the other ${100 - half}% at ${n2(base * (1 - l2 / 100))} (-${l2}%); after each fill the target = the new average + ${fl}% (no cut, no trailing); the target filled first, every limit buy left is cancelled</td></tr>` : "";
+  const xRow = xp ? `<tr><td>Expiry day</td><td>${esc((j.contract || {}).symbol || "")} expires ${day(xd)}: one LIMIT BUY at the open - ${xq}% of the first amount at ${n2(base * (1 - xl / 100))} (-${xl}%); filled → the target = the new average + ${fl}% (no cut, no trailing); the target filled first, it is cancelled; refused → bought at market at -${xl}%</td></tr>` : "";
+  const hg = j.hedge, hc = (hg || {}).contract || {}, hp = (hg || {}).position || {};
+  const hedgeRow = !hg ? "" : `<tr><td>Expiry hedge</td><td>${hg.status === "open" || hg.status === "closed"
+    ? `${esc(hc.symbol)} x${n0(hp.qty)} @ ${n2(hp.avg_price)} (${rsp(hp.invested)}) · target ${n2(hg.target_price)} (${hg.target_mult}×) · ${hg.status === "open" ? `now ${n2(hg.last_ltp)} · ${(hg.target_order || {}).ok && !(hg.target_order || {}).final ? "target at Angel" : "target refused - tried again every " + n0((R.hedge_target_retry_sec || 300) / 60) + " min"}` : "closed " + esc(EXIT[(hg.result || {}).exit_reason] || (hg.result || {}).exit_reason || "")}`
+    : `${esc(hg.status)} - ${esc(hg.reason || "")}`}</td></tr>`;
   const tol = R.topup_tolerance_pct || 0, lots = x => `${rsp(x)}: the most lots within ${rsp(x * (1 + tol / 100))}, at least 1`;
   const gift = j.gift_check || j.gift_close;
   const giftRow = gift ? `<tr><td>GIFT Nifty</td><td>${n2(gift.price)}${num(gift.move) ? ` · ${gift.move > 0 ? "+" : ""}${n0(gift.move)} points ${esc(gift.measured || "")} · <b class="${gift.verdict === "against" ? "down" : (gift.verdict === "with" ? "up" : "")}">${esc(gift.verdict)}</b> our ${esc((j.signal || {}).side)}` : " · the close (baseline)"} · ${tm(gift.at)} (information only)</td></tr>` : "";
@@ -294,7 +303,9 @@ function plan(d, j, p){
     const lim2 = !!(j.limit_topup2 && j.limit_topup2.ok);
     const limRow = [lt, j.limit_topup2].filter(x => x).map(x => `<tr><td>Limit BUY ${tms(x.at)}</td><td>${x.ok ? `${n0(x.qty)} @ ${n2(x.price)} (-${x.loss_pct}%) · ${esc(x.status || "open")}${x.booked ? ` · filled ${n0(x.booked)}` : ""} — ${xp ? `filled → target = the new average + ${fl}%; cancelled if the target fills first` : `instead of the -${l2}% buy; filled → the target keeps trailing 1 point per point, floor the new average + ${fl}%`}`
       : `not placed (${esc(x.error || "")}) — ${xp ? `bought at market at -${x.loss_pct}% instead` : `the -${l2}% buy stands`}`}</td></tr>`).join("");
-    const nextRow = done >= 100 || (lim && done > 0) || (xp && (lim || lim2)) ? "" : `<tr><td>At ${n2(base * (1 - (done ? l2 : l1) / 100))}</td><td>${done ? `(-${l2}%) add the other ${n0(100 - done)}% (${lots(first * (100 - done) / 100)}) → target = new average + ${fl}%`
+    const nextRow = done >= 100 || (lim && done > 0) || (xp && (lim || lim2)) ? ""
+      : xp ? `<tr><td>At ${n2(base * (1 - xl / 100))}</td><td>(-${xl}%) add ${xq}% at market (${lots(first * xq / 100)}) → target = new average + ${fl}%</td></tr>`
+      : `<tr><td>At ${n2(base * (1 - (done ? l2 : l1) / 100))}</td><td>${done ? `(-${l2}%) add the other ${n0(100 - done)}% (${lots(first * (100 - done) / 100)}) → target = new average + ${fl}%`
       : `(-${l1}%) add ${half}% (${lots(first * half / 100)}) → ${xp ? `target = new average + ${fl}%` : `${cut ? `target cut ${cut}%, then` : "target not cut,"} -1 per point, floor average + ${fl}%`}${lim ? "" : `; at ${n2(base * (1 - l2 / 100))} (-${l2}%) the other ${100 - half}%`}`}</td></tr>`;
     return `<div class="plan"><div class="k">Today's plan — live from ${esc(R.market_open)}</div><table>
       ${xRow}<tr><td>Open ${tms(dec.at)}</td><td>${n2(dec.ltp)} = ${pc(dec.pnl_pct)} vs the buy ${n2(base)}</td></tr>
@@ -302,8 +313,11 @@ function plan(d, j, p){
       ${limRow}${nextRow}
       ${tr ? `<tr><td>Trailing</td><td>${tr.active ? "on" : "stopped"}: from ${n2(tr.initial)}, 1 point per point below ${n2(tr.ref)} (lowest ${n2(tr.low)}), floor ${n2(tr.floor)} · ${(tr.steps || []).length} step(s)${tr.stop_reason ? " · " + esc(tr.stop_reason) : ""}</td></tr>` : ""}
       <tr><td>Target</td><td>${n2(t)} — sells the whole position (${n0(p.qty)}) when reached</td></tr>
-      <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} if the target is not hit</td></tr>${giftRow}${gtRow}</table></div>`;
+      <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}</table></div>`;
   }
+  if (xp) return `<div class="plan"><div class="k">Next-day plan — ${day(d.next_session)}, the option's expiry day, tracked live from ${esc(R.market_open)}</div><table>
+    ${xRow}<tr><td>Above ${n2(base * (1 - xl / 100))}</td><td>keep the target ${n2(t)} - no other top-up, no trailing</td></tr>
+    <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} that day if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}</table></div>`;
   return `<div class="plan"><div class="k">Next-day plan — ${day(d.next_session)}, tracked live from ${esc(R.market_open)}</div><table>
     ${xRow}<tr><td>Above ${n2(base * (1 - l1 / 100))}</td><td>(down < ${l1}%) keep the target ${n2(t)}${lp > 0 ? `; opened at ${n2(base * (1 - l1 / 100))} or above, a LIMIT BUY for the other ${100 - half}% goes in at once at ${n2(base * (1 - lp / 100))} (-${lp}%; ${lots(first * (100 - half) / 100)} at that price) instead of the -${l2}% buy; filled → the target keeps trailing 1 point per point, floor the new average + ${fl}%` : ""}</td></tr>
     <tr><td>At ${n2(base * (1 - l1 / 100))}</td><td>(-${l1}%) add ${half}% (${lots(first * half / 100)}); ${xp ? `target = the new average + ${fl}%` : `${cut ? `target cut ${cut}% (≈${n2(t * (1 - cut / 100))}); then` : `the target (${n2(t)}) not cut;`} 1 point lower per point below that buy, never under the new average + ${fl}%`}</td></tr>
@@ -432,6 +446,46 @@ function drawTopups(d){
   all.sort((a, b) => String(b.at).localeCompare(String(a.at)));
   document.getElementById("topups").innerHTML = all.length ? topupTable(all, true)
     : `<p class="empty">No top-up yet. A trade adds 50% when it first falls ${n0((d.rules || {}).topup_first_loss_pct)}% below the buy price, and the rest at -50% (100% at once if it opens 50% down; opened above -${n0((d.rules || {}).topup_first_loss_pct)}%, the rest is a limit buy at -${n0((d.rules || {}).limit_topup_loss_pct)}%) - each time the most lots within that amount + ${n0((d.rules || {}).topup_tolerance_pct)}%, at least 1.</p>`;
+}
+// ── the expiry hedge (owner, 26 Nov 2026) ─────────────────────────────────
+const HSTATUS = h => h.status === "open" ? `<span class="tag open">open</span>`
+  : h.status === "closed" ? `<span class="tag ${(h.result || {}).net_pnl > 0 ? "win" : "loss"}">${(h.result || {}).net_pnl > 0 ? "win" : "loss"}</span> ${esc(EXIT[(h.result || {}).exit_reason] || (h.result || {}).exit_reason || "")}`
+  : `<span class="tag rej">${esc(h.status === "skipped" ? "not bought" : h.status)}</span>`;
+function drawPair(d){
+  const p = d.pair, el = document.getElementById("pair");
+  if (!p){ el.innerHTML = ""; return; }
+  const b = p.btst || {}, h = p.hedge || {}, r = h.result || {};
+  const box = (k, v, n) => `<div class="box"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n || ""}</div></div>`;
+  const hNote = !h.symbol ? esc(h.reason || h.status || "")
+    : `${esc(h.symbol)} · ${n0(h.qty)} @ ${n2(h.avg_price)} (${rsp(h.invested)}) · ` + (h.status === "open"
+      ? `now ${n2(h.last_ltp)} · target ${n2(h.target_price)} (${h.target_mult}×, ${esc(h.target_status || "")})`
+      : `${esc(EXIT[r.exit_reason] || r.exit_reason || h.status)} @ ${n2(r.exit_price)}${num(r.times) ? " = " + r.times + "×" : ""} · net`);
+  const bNote = `${esc(b.symbol)} · ${n0(b.qty)} @ ${n2(b.avg_price)} (${rsp(b.invested)}) · ` + (b.net ? `closed @ ${n2(b.exit_price)} · net` : `now ${n2(b.last_ltp)} · target ${n2(b.target_price)}`);
+  el.innerHTML = `<h2>${p.expiry_today ? "Expiry day" : "BTST + expiry hedge"} — both trades</h2><div class="card">
+    <div class="cardhead"><div><div class="sym">BTST <span class="chip ${b.side === "CE" ? "ce" : "pe"}">${esc(b.side)}</span> + hedge <span class="chip ${h.side === "CE" ? "ce" : "pe"}">${esc(h.side)}</span></div>
+      <div class="n">${esc(b.symbol)} expires ${day(p.expiry_date)}${p.expiry_today ? " (today)" : ""} · ${esc(p.job_id)}</div></div>
+      <div class="hero"><div class="pnl ${cls(p.total)}">${rs(p.total)}</div><div class="n">both together · on ${rsp(p.invested)}</div></div></div>
+    <div class="grid">
+      ${box(`BTST ${esc(b.side)}`, `<b class="${cls(b.pnl)}">${rs(b.pnl)}</b>`, bNote)}
+      ${box(`Expiry hedge ${esc(h.side)} ${HSTATUS(h)}`, h.symbol ? `<b class="${cls(h.pnl)}">${rs(h.pnl)}</b>` : "–", hNote)}
+      ${box("Total", `<b class="${cls(p.total)}">${rs(p.total)}</b>`, "the BTST and its hedge")}
+    </div></div>`;
+}
+function drawHedges(d){
+  const hs = d.hedges || [], el = document.getElementById("hedges"), R = d.rules || {}, band = R.hedge_price_range || {};
+  if (!hs.length){ el.innerHTML = `<p class="empty">No expiry hedge yet. When a BTST's option expires the next session, the cheapest option of the other side priced ₹${(band.SENSEX || [4, 12]).join("–")} (SENSEX, BANKNIFTY) or ₹${(band.default || [2.5, 10]).join("–")} (the rest; none there: the top raised ${n0(R.hedge_range_extend)}) is bought right after it - the most lots within ${n0(R.hedge_amount_pct)}–${n2(R.hedge_amount_pct + R.hedge_amount_extra_pct)}% of the BTST's amount; target ${n0(R.hedge_target_mult)}×, out at ${esc(R.exit_at)} on the expiry day.</p>`; return; }
+  el.innerHTML = `<table><tr><th>Date</th><th>BTST</th><th>Hedge</th><th>Band · pick</th><th>Bought</th><th>Target</th><th>Now / exit</th><th>P&amp;L</th><th>Status</th></tr>` +
+    hs.map(h => { const r = h.result || {}, open = h.status === "open", b = h.budget || {};
+      const pnl = open ? h.live_pnl : r.net_pnl, pct = open ? h.live_pct : r.pnl_pct, bd = h.band_used || h.band;
+      return `<tr><td>${day(h.trade_date)}<span class="n">${esc(h.mode)} · expiry ${day(h.expiry_date)}</span></td>
+        <td class="l">${esc(h.btst_symbol || "")}<span class="n">${esc(h.btst_side || "")} · ${rsp(h.btst_invested)}</span></td>
+        <td class="l"><b>${esc(h.symbol || ((h.index || "") + " " + (h.side || "")))}</b><span class="n">${num(h.strike) ? "strike " + n0(h.strike) + " · lot " + n0(h.lot_size) : ""}</span></td>
+        <td>${bd ? "₹" + bd[0] + "–" + bd[1] : "–"}${h.extended ? ' <span class="tag rej" title="none in the band - its top raised">raised</span>' : ""}<span class="n">${num(h.ltp_at_pick) ? "picked @ " + n2(h.ltp_at_pick) : ""}${(h.in_band || []).length ? " · " + h.in_band.length + " priced in" : ""}</span></td>
+        <td>${h.qty ? n0(h.qty) + " @ " + n2(h.avg_price) : "–"}<span class="n">${h.qty ? rsp(h.invested) + (b.cap ? " (cap " + rsp(b.cap) + ")" : "") + " · " + tm(h.entry_at) : ""}</span></td>
+        <td>${n2(h.target_price)}<span class="n">${num(h.target_mult) ? h.target_mult + "× · " : ""}${esc(h.target_status || "")}${h.target_tries > 1 ? " · " + h.target_tries + " tries" : ""}</span></td>
+        <td>${open ? n2(h.last_ltp) : n2(r.exit_price)}<span class="n">${open ? tm(h.last_ltp_at) + (num(h.ltp_high) ? " · high " + n2(h.ltp_high) : "") : tm(r.closed_at) + (num(r.times) ? " · " + r.times + "×" : "")}</span></td>
+        <td class="${cls(pnl)}">${rs(pnl)}<span class="n ${cls(pct)}">${pc(pct)}${!open && num(pnl) ? " · net" : ""}</span></td>
+        <td class="l">${HSTATUS(h)}${h.reason ? `<div class="n" style="white-space:normal">${esc(h.reason)}</div>` : ""}</td></tr>`; }).join("") + `</table>`;
 }
 function parkedHtml(d){
   const ps = d.parked || [];
@@ -619,7 +673,7 @@ function drawTrades(d){
         <td>${r.qty ? n0(r.entry_qty || r.qty) + " @ " + n2(r.entry_price) : "–"}<span class="n">${tm(r.buy_at)}</span></td>
         <td>${n2(r.avg_price)}<span class="n">${rsp(r.invested)}${r.added_qty ? " · +" + n0(r.added_qty) + " @ " + n2(r.added_price) : ""}</span></td>
         <td>${n2(r.now_price)}<span class="n">${nowNote}</span></td>
-        <td class="${cls(r.live_pnl)}">${rs(r.live_pnl)}<span class="n ${cls(r.live_pct)}">${pc(r.live_pct)}</span></td>
+        <td class="${cls(r.live_pnl)}">${rs(r.live_pnl)}<span class="n ${cls(r.live_pct)}">${pc(r.live_pct)}</span>${r.hedge ? `<span class="n" title="the expiry hedge ${esc(r.hedge.symbol || "")} (${esc(r.hedge.status)})">hedge ${r.hedge.symbol ? `<b class="${cls(r.hedge.pnl)}">${rs(r.hedge.pnl)}</b>` : esc(r.hedge.status)}</span>` : ""}</td>
         <td class="l">${ext(r.extremes)}</td>
         <td>${n2(r.target)}<span class="n">${r.target_kind === "amo_target" ? "AMO" : (r.watched ? "watched" : (r.target ? "limit" : ""))}${r.trail ? " · trail " + r.trail.steps : ""}</span></td>
         <td class="l">${giftCell(r.gift)}</td>
@@ -706,6 +760,8 @@ function drawStats(d){
       ${k("Avg per trade", rs(s.avg_pnl), cls(s.avg_pnl))}${k("Avg % of invested", pc(s.avg_pct), cls(s.avg_pct))}${k("Profit factor", s.profit_factor == null ? "–" : n2(s.profit_factor))}
       ${k("Best / worst", rs(s.best) + " / " + rs(s.worst))}${k("Max drawdown", rsp(s.max_drawdown))}${k("Charges", rsp(s.charges))}
       ${k("Target / timed exit", s.target_hits + " / " + s.time_exits)}${k("Averaged / trailed", s.averaged + " / " + (s.trailed || 0))}${k("Invested (sum)", rsp(s.invested_total))}
+      ${s.hedges || s.hedge_skipped ? k("Expiry hedges", s.hedges + " closed · " + s.hedge_target_hits + " hit 20×" + (s.hedge_skipped ? " · " + s.hedge_skipped + " not bought" : ""))
+        + k("Hedges net", rs(s.hedge_net), cls(s.hedge_net)) + k("BTST + hedges", rs(s.with_hedges_net), cls(s.with_hedges_net)) : ""}
     </div></div>`;
   };
   document.getElementById("stats").innerHTML = `<div class="modes">${(d.stats || []).map(mode).join("")}</div>
@@ -832,7 +888,7 @@ async function tick(){
     const d = await (await fetch("/api/state")).json();
     LAST = d;
     if (HIST.open && HIST.data) (HIST.data.jobs || []).forEach(j => { if (j.position) loadChart(j.job_id); });
-    drawHead(d); drawGift(d); drawOpen(d); drawCapital(d); drawTrades(d); drawTopups(d); drawStats(d); drawSys(d); drawMsgs(d);
+    drawHead(d); drawGift(d); drawPair(d); drawOpen(d); drawCapital(d); drawTrades(d); drawTopups(d); drawHedges(d); drawStats(d); drawSys(d); drawMsgs(d);
   }catch(e){ document.getElementById("chips").innerHTML = `<span class="chip bad"><i></i>disconnected</span>`; }
 }
 tick(); setInterval(tick, 3000);

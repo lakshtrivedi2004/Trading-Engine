@@ -179,6 +179,8 @@ def at(y, mo, d, h, mi, s=0):
 # Sections 1-25 were written for the first top-up at -25% with the target cut 25%; they keep
 # those as settings (both still are). Section 26 checks the shipped rule: -30%, no cut.
 OLD_TOPUP = {"topup_first_loss_pct": 25.0, "target_cut_pct": 25.0}
+# The expiry hedge (owner, 26 Nov 2026) has its own section (29); the desks before it run without it.
+NO_HEDGE = {"hedge_enabled": False}
 
 
 def desk(model=None, cfg=None):
@@ -187,7 +189,7 @@ def desk(model=None, cfg=None):
     conf = {"lots": 1, "scan_start": "15:15", "scan_end": "15:30", "decide_at": "09:15:30", "exit_at": "15:14",
             "target_mult": {"default": 2.0, "SENSEX": 3.0}, "avg_down_loss_pct": 20.0, "avg_target_pct": 10.0,
             "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True, "ltp_poll_sec": 0, "trail_modify_gap_sec": 0,
-            "gift_target_enabled": False, **OLD_TOPUP}
+            "gift_target_enabled": False, **OLD_TOPUP, **NO_HEDGE}
     conf.update(cfg or {})
     logs, sent = [], []
     st = BtstStrategy(conf, store, broker, lambda: MASTER, model or Model(GOOD), "test_channel",
@@ -943,7 +945,7 @@ def desk8():
     conf = {"lots": 1, "scan_start": "15:15", "scan_end": "15:30", "decide_at": "09:15:30", "exit_at": "15:14",
             "target_mult": {"default": 2.0, "SENSEX": 3.0}, "avg_down_loss_pct": 20.0, "avg_target_pct": 10.0,
             "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True, "manage_poll_sec": 1, "poll_sec": 3,
-            "gift_target_enabled": False, **OLD_TOPUP}
+            "gift_target_enabled": False, **OLD_TOPUP, **NO_HEDGE}
     lg = []
     s_ = BtstStrategy(conf, store, br, lambda: MASTER, Model(GOOD), "test_channel", log=lg.append,
                       now=lambda: CLOCK["t"], notifier=SimpleNamespace(send=lambda *_: None),
@@ -1186,7 +1188,7 @@ def live_desk(day=22, cfg=None):
             "target_mult": {"default": 2.0, "SENSEX": 3.0}, "avg_down_loss_pct": 20.0, "avg_target_pct": 10.0,
             "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True, "ltp_poll_sec": 0, "order_poll_sec": 0,
             "amo_exit": True, "amo_at": "16:01", "amo_until": "08:55", "amo_tries": 3, "amo_retry_sec": 300,
-            "gift_target_enabled": False, **OLD_TOPUP}
+            "gift_target_enabled": False, **OLD_TOPUP, **NO_HEDGE}
     conf.update(cfg or {})
     lg, sent = [], []
     s_ = BtstStrategy(conf, store, AngelBtstBroker(ex, sleep=lambda s: None, log=lambda *_: None), lambda: MASTER,
@@ -2713,7 +2715,7 @@ def live21(send):
     store = MongoStore(client=_Client(), db_name="sp")
     base = {"lots": 1, "decide_at": "09:15:30", "target_mult": {"default": 2.0}, "markers": ["BTST", "Disclaimer"],
             "ai_fallback_regex": True, "ltp_poll_sec": 0, "order_poll_sec": 0, "amo_exit": True, "amo_tries": 3,
-            "amo_retry_sec": 300, "gift_target_enabled": False, **OLD_TOPUP}
+            "amo_retry_sec": 300, "gift_target_enabled": False, **OLD_TOPUP, **NO_HEDGE}
     s_ = BtstStrategy(dict(base, **conf), store, AngelBtstBroker(ex, sleep=lambda s: None, log=lambda *_: None),
                       lambda: MASTER, Model(GOOD), "test_channel", log=[].append, now=lambda: CLOCK["t"],
                       notifier=SimpleNamespace(send=lambda *_: None), cost_model=CostModel.load())
@@ -2838,7 +2840,7 @@ exF = Exchange()
 exF.freeze = 1800
 stF = MongoStore(client=_Client(), db_name="fz")
 sentF = []
-sF = BtstStrategy({"principal": 1900000, "trade_pct": 10, "amount_tolerance_pct": 10, "scan_start": "15:15",
+sF = BtstStrategy({**NO_HEDGE, "principal": 1900000, "trade_pct": 10, "amount_tolerance_pct": 10, "scan_start": "15:15",
                    "scan_end": "15:30", "exit_at": "15:14", "target_mult": {"default": 2.0},
                    "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True, "ltp_poll_sec": 0, "order_poll_sec": 0,
                    "trail_modify_gap_sec": 0, "amo_exit": True, "amo_at": "16:01", "amo_until": "08:55",
@@ -3032,8 +3034,8 @@ check("...Monday 09:13: +240 since the close is not used - the target stays 210,
       and any("16:35 price on the entry day was not read, the target stays 210.00" in x for x in sent23b),
       str(g23b)[:200] + str(sent23b[-1:]))
 
-section("24. The option's expiry day as the next session: limit buys at -60% and -87%, the target the average + 5% "
-        "(owner, 14 Nov 2026)")
+section("24. The option's expiry day as the next session: ONE limit buy, 100% at -87%, the target the average + 5% "
+        "(owner, 26 Nov 2026; was 50% at -60% and 50% at -87%)")
 XP = {"lots": 4, "topup_tolerance_pct": 10, "limit_topup_loss_pct": 53}
 
 
@@ -3062,62 +3064,70 @@ def sells(b_):
     return [(o["qty"], o["price"]) for o in b_.orders.values() if o["side"] == "SELL" and o["status"] == "open"]
 
 
+_shipped24 = _json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config",
+                                          "btst.json")))
+check("config/btst.json: the expiry day's one top-up - 100% at -87%, then the average + 5%; the old -60% / -87% "
+      "pair gone", _shipped24.get("expiry_topup_loss_pct") == 87.0 and _shipped24.get("expiry_topup_pct") == 100.0
+      and _shipped24.get("expiry_target_pct") == 5.0 and "expiry_topup_first_loss_pct" not in _shipped24
+      and "expiry_topup_second_loss_pct" not in _shipped24)
+AVG_X = (100.0 * 260 + 13.0 * 2145) / 2405
+TGT_X = tick_round(AVG_X * 1.05, 0.05, up=True)
 sX, stX, bX, lgX, sentX = xp_day(40, 95.0)
 jX = stX.open_job()
-l1, l2 = jX.get("limit_topup") or {}, jX.get("limit_topup2") or {}
-check("opened at 95 on the option's expiry day: LIMIT BUYs at once - 50% at 40.00 (-60%; Rs 13,000, the most lots "
-      "within Rs 14,300 = 5 lots, 325) and the other 50% at 13.00 (-87%; 16 lots, 1,040); not the -53% one",
-      jX["contract"]["expiry_date"] == "2026-10-27" and l1.get("ok") and l1["price"] == 40.0 and l1["qty"] == 325
-      and l1["loss_pct"] == 60.0 and l2.get("ok") and l2["price"] == 13.0 and l2["qty"] == 1040
-      and l2["loss_pct"] == 87.0 and not jX.get("topups"), str((l1, l2))[:300])
-check("...said so on Telegram", any("expires today" in x and "-60%" in x and "-87%" in x for x in sentX))
-xp_px(10, 0, 75.0, sX)
-xp_px(10, 30, 50.0, sX)
+l1 = jX.get("limit_topup") or {}
+check("opened at 95 on the option's expiry day: ONE LIMIT BUY at once - 100% of Rs 26,000 at 13.00 (-87%), the "
+      "most lots within Rs 28,600 = 33 lots (2,145); no second, not the -53% one",
+      jX["contract"]["expiry_date"] == "2026-10-27" and l1.get("ok") and l1["price"] == 13.0 and l1["qty"] == 2145
+      and l1["loss_pct"] == 87.0 and l1["pct"] == 100.0 and not jX.get("limit_topup2") and not jX.get("topups")
+      and [o["side"] for o in bX.orders.values() if o["status"] == "open"].count("BUY") == 1, str(l1)[:300])
+check("...said so on Telegram (-87%, 100%; no -60%)",
+      any("expires today" in x and "-87%" in x and "100%" in x and "-60%" not in x for x in sentX), str(sentX[-2:]))
+for h_, m_, px_ in ((10, 0, 75.0), (10, 30, 50.0), (11, 0, 40.0), (11, 30, 20.0)):
+    xp_px(h_, m_, px_, sX)
 jX = stX.open_job()
-check("75 (-25%), then 50 (-50%): nothing bought at market, no target cut, no trailing - the target stays 210",
-      not jX.get("topups") and jX["target_price"] == 210.0 and not jX.get("trail"), str(jX.get("topups")))
-xp_px(11, 0, 40.0, sX)
-jX = stX.open_job()
-check("40 (-60%): the first limit buy fills - 585 @ 66.67; the target = the average + 5% = 70.00, for all 585; the "
-      "-87% buy still resting", [u["step"] for u in jX["topups"]] == ["limit"] and jX["position"]["qty"] == 585
-      and jX["target_price"] == 70.0 and sells(bX) == [(585, 70.0)] and not jX.get("trail")
-      and bX.orders[l2["order_id"]]["status"] == "open", str({k: jX.get(k) for k in ("target_price", "position")})[:300])
-xp_px(11, 30, 70.0, sX)
-jX = stX.get_job(jX["job_id"])
-check("70: the target fills before the -87% buy - closed, a target hit; the -87% limit buy cancelled",
-      jX["status"] == "closed" and (jX.get("result") or {}).get("target_hit")
-      and bX.orders[l2["order_id"]]["status"] == "cancelled" and jX["limit_topup2"]["final"],
-      str((jX.get("result") or {}).get("exit_reason")) + " " + bX.orders[l2["order_id"]]["status"])
-
-sX, stX, bX, lgX, sentX = xp_day(41, 95.0)
-xp_px(11, 0, 40.0, sX)
+check("75 (-25%), 50 (-50%), 40 (-60%), 20 (-80%): nothing bought - no -30% / -50% / -60% top-up, no cut, no "
+      "trailing; the target stays 210", not jX.get("topups") and jX["target_price"] == 210.0 and not jX.get("trail")
+      and jX["position"]["qty"] == 260, str(jX.get("topups")))
 xp_px(12, 0, 13.0, sX)
 jX = stX.open_job()
-check("both fill (40, then 13): 1,625 @ 32.32; the target twice the average + 5% - 70.00, then 33.95; 100% added",
-      [u["step"] for u in jX["topups"]] == ["limit", "limit2"] and jX["position"]["qty"] == 1625
-      and jX["position"]["avg_price"] == 32.32 and jX["target_price"] == 33.95 and jX["topped_pct"] == 100
-      and sells(bX) == [(1625, 33.95)]
-      and [h["price"] for h in jX["target_history"] if h["kind"].startswith("target_after")] == [70.0, 33.95],
-      str({k: jX.get(k) for k in ("target_price", "topped_pct")}))
+check(f"13 (-87%): the limit buy fills - 2,405 @ {AVG_X:.2f}; the target = the average + 5% = {TGT_X:.2f} for all "
+      f"2,405; 100% added, no trailing", [u["step"] for u in jX["topups"]] == ["limit"]
+      and jX["position"]["qty"] == 2405 and jX["position"]["avg_price"] == round(AVG_X, 2)
+      and jX["target_price"] == TGT_X and jX["topped_pct"] == 100 and sells(bX) == [(2405, TGT_X)]
+      and not jX.get("trail"), str({k: jX.get(k) for k in ("target_price", "position", "topped_pct")})[:300])
 xp_px(12, 30, 9.0, sX)
-check("...9 (-91%): nothing more", len(stX.open_job()["topups"]) == 2)
+check("...9 (-91%): nothing more", len(stX.open_job()["topups"]) == 1)
+xp_px(13, 0, TGT_X, sX)
+jX = stX.get_job(jX["job_id"])
+check("...back to the target: closed, a target hit", jX["status"] == "closed" and jX["result"]["target_hit"]
+      and jX["result"]["qty"] == 2405, str(jX.get("result", {}).get("exit_reason")))
+
+sX, stX, bX, lgX, sentX = xp_day(41, 95.0)
+xp_px(11, 0, 211.0, sX)
+jX = stX.get_job(stX.recent_jobs(1)[0]["job_id"])
+l1 = jX["limit_topup"]
+check("211: the target fills before the -87% buy - closed, a target hit; the limit buy cancelled",
+      jX["status"] == "closed" and jX["result"]["target_hit"] and bX.orders[l1["order_id"]]["status"] == "cancelled"
+      and jX["limit_topup"]["final"], str((jX.get("result") or {}).get("exit_reason")))
 
 sX, stX, bX, lgX, sentX = xp_day(42, 95.0)
-xp_px(11, 0, 40.0, sX)
-jid_x, l2 = stX.open_job()["job_id"], stX.open_job()["limit_topup2"]
+jid_x, l1 = stX.open_job()["job_id"], stX.open_job()["limit_topup"]
 xp_px(15, 14, 45.0, sX)
 jX = stX.get_job(jid_x)
-check("15:14 with the -87% buy resting: cancelled, the 585 sold at market",
-      jX["status"] == "closed" and jX["result"]["exit_reason"] == "time_exit" and jX["result"]["qty"] == 585
-      and bX.orders[l2["order_id"]]["status"] == "cancelled", str(jX.get("result"))[:200])
+check("15:14 with the -87% buy resting: cancelled, the 260 sold at market",
+      jX["status"] == "closed" and jX["result"]["exit_reason"] == "time_exit" and jX["result"]["qty"] == 260
+      and bX.orders[l1["order_id"]]["status"] == "cancelled", str(jX.get("result"))[:200])
 
 sX, stX, bX, lgX, sentX = xp_day(43, 10.0)
 for mi in (16, 17):
     xp_px(9, mi, 10.0, sX)
 jX = stX.open_job()
-check("opened at 10 (-90%): both limit buys fill at once at the market - 1,625 @ 24.40, the target 25.65 "
-      "(the average + 5%)", [u["step"] for u in jX["topups"]] == ["limit", "limit2"]
-      and jX["position"]["qty"] == 1625 and jX["position"]["avg_price"] == 24.4 and jX["target_price"] == 25.65,
+AVG_G = (100.0 * 260 + 10.0 * 2145) / 2405
+check("opened at 10 (-90%): the limit buy fills at once at the market - 2,405 @ "
+      f"{AVG_G:.2f}, the target {tick_round(AVG_G * 1.05, 0.05, up=True):.2f} (the average + 5%)",
+      [u["step"] for u in jX["topups"]] == ["limit"] and jX["position"]["qty"] == 2405
+      and jX["position"]["avg_price"] == round(AVG_G, 2)
+      and jX["target_price"] == tick_round(AVG_G * 1.05, 0.05, up=True),
       str({k: jX.get(k) for k in ("topups", "target_price")})[:300])
 
 
@@ -3129,15 +3139,18 @@ def refuse_deep(b_):
 
 sX, stX, bX, lgX, sentX = xp_day(44, 95.0, before_open=refuse_deep)
 jX = stX.open_job()
-check("the -87% limit buy refused: said so - that level is bought at market instead",
-      jX["limit_topup"]["ok"] and not jX["limit_topup2"]["ok"]
-      and any("was not placed" in x and "at market" in x for x in sentX))
+check("the -87% limit buy refused: said so - bought at market at -87% instead",
+      not jX["limit_topup"]["ok"] and any("was not placed" in x and "at market" in x for x in sentX))
 xp_px(11, 0, 40.0, sX)
+check("...40 (-60%): nothing", not stX.open_job().get("topups"))
 xp_px(12, 0, 13.0, sX)
 jX = stX.open_job()
-check("...40: the -60% limit fills; 13 (-87%): the other 50% at market, 16 lots - the target the average + 5% = 33.95",
-      [u["step"] for u in jX["topups"]] == ["limit", "second"] and jX["topups"][1]["qty"] == 1040
-      and jX["target_price"] == 33.95 and not jX.get("trail"), str(jX.get("topups"))[:300])
+check(f"...13 (-87%): 100% at market, 33 lots (2,145) - the target the average + 5% = {TGT_X:.2f}",
+      [u["step"] for u in jX["topups"]] == ["full"] and jX["topups"][0]["qty"] == 2145
+      and jX["topups"][0]["pct"] == 100.0 and jX["target_price"] == TGT_X and not jX.get("trail"),
+      str(jX.get("topups"))[:300])
+xp_px(12, 30, 9.0, sX)
+check("...9: nothing more (100% is in)", len(stX.open_job()["topups"]) == 1)
 
 st, store, broker, logs, sent = lim_day(45, 95.0)
 j = store.open_job()
@@ -3146,8 +3159,15 @@ check("not the expiry day (a 27 Oct option on Fri 23 Oct): as before - one limit
 b3 = PaperBtstBroker(lambda c: PRICE["ltp"], log=lambda *_: None, today=lambda: CLOCK["t"].date())
 sX, stX, bX, lgX, sentX = xp_day(46, 95.0)
 b3.adopt(stX.open_job())
-check("a restart (paper) takes both expiry-day limit buys back",
-      sorted(o["price"] for o in b3.orders.values() if o["side"] == "BUY") == [13.0, 40.0])
+check("a restart (paper) takes the expiry day's limit buy back",
+      sorted(o["price"] for o in b3.orders.values() if o["side"] == "BUY") == [13.0])
+old_job = dict(stX.open_job(), limit_topup={**stX.open_job()["limit_topup"], "price": 40.0, "loss_pct": 60.0,
+                                            "pct": 50.0},
+               limit_topup2={**stX.open_job()["limit_topup"], "order_id": "OLD-2"})
+b4 = PaperBtstBroker(lambda c: PRICE["ltp"], log=lambda *_: None, today=lambda: CLOCK["t"].date())
+b4.adopt(old_job)
+check("...a job from the old rule (two limit buys) is still adopted whole",
+      sorted(o["price"] for o in b4.orders.values() if o["side"] == "BUY") == [13.0, 40.0])
 
 section("25. GIFT Nifty 0 to 50 points our way at 09:11: the target down to 1.72 x (owner, 16 Nov 2026)")
 s25, st25, br25, lg25, sent25 = gift_0913(30)
@@ -3347,8 +3367,8 @@ PRICE["ltp"] = 95.0
 s_.step()
 xp_px(10, 0, 70.0, s_)
 j_ = st_.open_job()
-check("the option's expiry day: -30% does nothing (its levels are -60% / -87%)",
-      not j_.get("topups") and j_["target_price"] == 210.0 and (j_.get("limit_topup") or {}).get("price") == 40.0)
+check("the option's expiry day: -30% does nothing (its one level is -87%)",
+      not j_.get("topups") and j_["target_price"] == 210.0 and (j_.get("limit_topup") or {}).get("price") == 13.0)
 
 section("27. Out at 15:30; a new signal while the trade waits for it: sold at once, the new one entered "
         "(owner, 20 Nov 2026)")
@@ -3798,6 +3818,349 @@ grec6.pass_once()
 d6 = gst5.gift_session("2026-11-20-S2")
 check("the evening session: Moneycontrol read at its first price (whatever it shows then - 25,770 = +25)",
       d6["base"] == 25770.0 and d6["change"] == 25.0, str({k: d6.get(k) for k in ("base", "base_from", "change")}))
+
+section("29. The expiry hedge: the other side's cheap strike, 10% + 2.5% of the BTST, target 20 x, out at 15:30 "
+        "(owner, 26 Nov 2026)")
+from btst import hedge as H                                       # noqa: E402
+from btst import modes as MODES                                   # noqa: E402
+
+check("config/btst.json: the hedge on - SENSEX / BANKNIFTY Rs 4-12, the rest Rs 2.5-10, +5 when none; 10% + 2.5%; "
+      "20 x; tried again every 300 s",
+      _shipped24.get("hedge_enabled") is True
+      and _shipped24.get("hedge_price_range") == {"SENSEX": [4.0, 12.0], "BANKNIFTY": [4.0, 12.0], "default": [2.5, 10.0]}
+      and _shipped24.get("hedge_range_extend") == 5.0 and _shipped24.get("hedge_amount_pct") == 10.0
+      and _shipped24.get("hedge_amount_extra_pct") == 2.5 and _shipped24.get("hedge_target_mult") == 20.0
+      and _shipped24.get("hedge_target_retry_sec") == 300)
+
+
+def _opt(name, strike, side, expiry, token, seg="NFO", lot="65"):
+    return {"name": name, "instrumenttype": "OPTIDX", "symbol": f"{name}{expiry[:5]}{expiry[7:]}{strike}{side}",
+            "token": token, "strike": f"{strike * 100}.000000", "expiry": expiry, "lotsize": lot, "exch_seg": seg,
+            "tick_size": "5.000000"}
+
+
+# NIFTY 27 Oct: PEs 22,000 - 22,700 and CEs 23,000 - 23,500; one 3 Nov PE (another expiry: never picked)
+HMASTER = ([_opt("NIFTY", k, "PE", "27OCT2026", f"P{k}") for k in range(22000, 22800, 100)]
+           + [_opt("NIFTY", k, "CE", "27OCT2026", f"C{k}") for k in range(23000, 23600, 100)]
+           + [_opt("NIFTY", 22100, "PE", "03NOV2026", "P22100X")])
+PX = {}
+PE_PX = {"P22700": 60.0, "P22600": 35.0, "P22500": 18.0, "P22400": 9.5, "P22300": 5.0, "P22200": 2.55,
+         "P22100": 1.2, "P22000": 0.6, "P22100X": 3.0}
+
+# ── the choice alone (btst/hedge.py) ──────────────────────────────────────────
+ch = H.chain(HMASTER, "NIFTY", "PE", "2026-10-27")
+check("the chain: every 27 Oct NIFTY PE (8), lowest strike first, marked role hedge; the 3 Nov one left out",
+      [c["strike"] for c in ch] == [22000.0 + 100 * i for i in range(8)] and all(c["role"] == "hedge" for c in ch)
+      and "P22100X" not in [c["token"] for c in ch] and ch[0]["lot_size"] == 65 and ch[0]["tick"] == 0.05)
+check("the bands: SENSEX and BANKNIFTY Rs 4-12, NIFTY and the rest Rs 2.5-10",
+      H.price_band(_shipped24["hedge_price_range"], "SENSEX") == (4.0, 12.0)
+      and H.price_band(_shipped24["hedge_price_range"], "BANKNIFTY") == (4.0, 12.0)
+      and H.price_band(_shipped24["hedge_price_range"], "NIFTY") == (2.5, 10.0)
+      and H.price_band(_shipped24["hedge_price_range"], "FINNIFTY") == (2.5, 10.0))
+c_, p_, b_, e_ = H.pick(ch, PE_PX, 2.5, 10.0, 5.0)
+check("the cheapest inside Rs 2.5-10 (9.5, 5, 2.55 - not 1.2 or 0.6 below it): 22,200 PE @ 2.55",
+      c_["strike"] == 22200.0 and p_ == 2.55 and b_ == (2.5, 10.0) and not e_)
+c_, p_, b_, e_ = H.pick(ch, PE_PX, 4.0, 12.0, 5.0)
+check("...Rs 4-12 (SENSEX / BANKNIFTY): 5.00", p_ == 5.0 and c_["strike"] == 22300.0)
+c_, p_, b_, e_ = H.pick(ch, {"P22700": 60.0, "P22600": 13.5, "P22500": 11.0, "P22400": 0.9}, 2.5, 10.0, 5.0)
+check("none inside Rs 2.5-10: the top raised 5 - Rs 2.5-15 - the cheapest there, 11.00", p_ == 11.0
+      and c_["strike"] == 22500.0 and b_ == (2.5, 15.0) and e_)
+c_, p_, b_, e_ = H.pick(ch, {"P22700": 60.0, "P22600": 16.0, "P22400": 1.0}, 2.5, 10.0, 5.0)
+check("none even in Rs 2.5-15: no contract", c_ is None and p_ is None and b_ == (2.5, 15.0))
+c_, p_, b_, e_ = H.pick(ch, {"P22300": 5.0, "P22200": 5.0}, 2.5, 10.0, 5.0)
+check("two at the same price: the one nearer the money (a PE's higher strike)", c_["strike"] == 22300.0)
+chc = H.chain(HMASTER, "NIFTY", "CE", "2026-10-27")
+c_, p_, b_, e_ = H.pick(chc, {"C23200": 4.0, "C23300": 4.0}, 2.5, 10.0, 5.0)
+check("...a CE's lower strike", c_["strike"] == 23200.0)
+check("the size: Rs 26,000 BTST, 2.55 x 65 - the most lots within Rs 3,250 (10% + 2.5%) = 19",
+      H.size(26000, 2.55, 65, 10, 2.5) == (19, 2600.0, 3250.0, 165.75))
+check("...Rs 10,000, a Rs 300 lot: 4 lots (Rs 1,200, within Rs 1,000 - 1,250)", H.size(10000, 15, 20, 10, 2.5)[0] == 4)
+check("...one lot above the cap: 0 (no hedge)", H.size(6500, 14, 65, 10, 2.5)[0] == 0)
+
+
+# ── the desk ─────────────────────────────────────────────────────────────────
+def hdesk(cfg=None, quotes=True, broker_cls=PaperBtstBroker):
+    """The desk of section 24 (260 @ 100 on Mon 26 Oct, the 27 Oct option) with the hedge on: the hedge's
+    contracts priced from PX, the BTST's from PRICE."""
+    store = MongoStore(client=_Client(), db_name="h")
+    price = lambda c: PX.get(str(c["token"])) if c.get("role") == "hedge" else PRICE["ltp"]
+    br = broker_cls(price, funds=1e9, log=lambda *_: None, today=lambda: CLOCK["t"].date())
+    conf = {"lots": 4, "scan_start": "15:15", "scan_end": "15:30", "exit_at": "15:30",
+            "target_mult": {"default": 2.0}, "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True,
+            "ltp_poll_sec": 0, "trail_modify_gap_sec": 0, "order_poll_sec": 0, "gift_target_enabled": False,
+            "gift_enabled": False, "topup_tolerance_pct": 10, "limit_topup_loss_pct": 53,
+            "hedge_enabled": True, "hedge_price_range": {"SENSEX": [4.0, 12.0], "BANKNIFTY": [4.0, 12.0],
+                                                         "default": [2.5, 10.0]},
+            "hedge_range_extend": 5.0, "hedge_amount_pct": 10.0, "hedge_amount_extra_pct": 2.5,
+            "hedge_target_mult": 20.0, "hedge_target_retry_sec": 300}
+    conf.update(cfg or {})
+    lg, sent_ = [], []
+    q = (lambda cs: {c["token"]: PX[c["token"]] for c in cs if PX.get(c["token"])}) if quotes else None
+    s_ = BtstStrategy(conf, store, br, lambda: MASTER + HMASTER, Model(GOOD), "test_channel", log=lg.append,
+                      now=lambda: CLOCK["t"], notifier=SimpleNamespace(send=sent_.append),
+                      cost_model=CostModel.load(), quotes=q)
+    return s_, store, br, lg, sent_
+
+
+def h_entry(n, px=None, cfg=None, quotes=True, day=26, model=None, text=SAMPLE, broker_cls=PaperBtstBroker):
+    PX.clear()
+    PX.update(PE_PX if px is None else px)
+    at(2026, 10, day, 15, 18)
+    PRICE["ltp"] = 100.0
+    s_, st_, b_, lg_, sent_ = hdesk(cfg, quotes, broker_cls)
+    if model:
+        s_.llm = model
+    s_.on_message(msg(n, text, 15, 18, day=day))
+    s_.step()
+    return s_, st_, b_, lg_, sent_
+
+
+def h_at(s_, d, h, mi, btst=None, hedge=None, sec=0):
+    at(2026, 10, d, h, mi, sec)
+    if btst is not None:
+        PRICE["ltp"] = btst
+    if hedge is not None:
+        PX["P22200"] = hedge
+    s_.step()
+
+
+sH, stH, bH, lgH, sentH = h_entry(90)
+jH = stH.open_job()
+hH = jH.get("hedge") or {}
+check("a CE BTST whose option expires the next session: right after it, 22,200 PE x 1,235 (19 lots) @ 2.55 - the "
+      "cheapest PE within Rs 2.5-10, Rs 3,149 within Rs 3,250 (10% + 2.5% of the Rs 26,000 BTST)",
+      jH["position"]["qty"] == 260 and hH.get("status") == "open" and hH["contract"]["symbol"].endswith("22200PE")
+      and hH["side"] == "PE" and hH["position"]["qty"] == 1235 and hH["position"]["avg_price"] == 2.55
+      and hH["budget"]["cap"] == 3250.0 and hH["budget"]["lots"] == 19 and hH["band_used"] == [2.5, 10.0]
+      and not hH["extended"] and hH["mode"] == "paper", str({k: hH.get(k) for k in ("status", "position", "budget")}))
+check("...its target 51.00 (20 x 2.55) resting as a LIMIT sell", hH["target_price"] == 51.0
+      and hH["target_order"]["ok"] and bH.orders[hH["target_order"]["order_id"]]["price"] == 51.0
+      and bH.orders[hH["target_order"]["order_id"]]["status"] == "open" and hH["target_tries"] == 1)
+check("...the strikes priced inside the band kept (2.55, 5, 9.5)", [x["ltp"] for x in hH["in_band"]] == [2.55, 5.0, 9.5])
+check("...said on Telegram", any("EXPIRY HEDGE BOUGHT" in x and "22200PE" in x and "51.00" in x for x in sentH))
+check("...its orders are its own: the BTST's job.orders has none of them (the BTST's charges stay the BTST's)",
+      not any(str(o.get("kind", "")).startswith("hedge") for o in jH["orders"])
+      and [o["kind"] for o in hH["orders"]] == ["hedge_buy", "hedge_target"])
+check("...and the BTST's own target is untouched: 210 resting for its 260",
+      jH["target_price"] == 210.0 and sorted(o["price"] for o in bH.orders.values()
+                                             if o["side"] == "SELL" and o["status"] == "open") == [51.0, 210.0])
+pairH = sH.status()["pair"]
+check("the page: both trades at the top, with the P&L of each and the total",
+      pairH and pairH["btst"]["symbol"] == jH["contract"]["symbol"] and pairH["hedge"]["symbol"].endswith("22200PE")
+      and pairH["hedge"]["status"] == "open" and not pairH["expiry_today"] and pairH["expiry_date"] == "2026-10-27",
+      str(pairH)[:300])
+rowsH = sH.status()["hedges"]
+check("...and in the hedges table", len(rowsH) == 1 and rowsH[0]["qty"] == 1235 and rowsH[0]["target_price"] == 51.0
+      and rowsH[0]["target_status"].startswith("placed"))
+h_at(sH, 26, 15, 40, hedge=3.0)
+check("15:40 (entry day): the hedge's price kept (3.00), P&L +Rs 556", stH.open_job()["hedge"]["last_ltp"] == 3.0
+      and sH.status()["pair"]["hedge"]["pnl"] == round((3.0 - 2.55) * 1235, 2))
+h_at(sH, 27, 9, 15, btst=95.0, hedge=2.0, sec=5)
+hH = stH.open_job()["hedge"]
+check("the expiry day's open: yesterday's DAY target died at the close - placed again at once (try 2), a new order",
+      hH["target_tries"] == 2 and hH["target_order"]["ok"] and hH["target_order"]["order_id"] != hH["orders"][1]["order_id"]
+      and bH.orders[hH["target_order"]["order_id"]]["status"] == "open", str(hH.get("target_history"))[-300:])
+check("...the BTST's one -87% limit buy beside it", (stH.open_job().get("limit_topup") or {}).get("price") == 13.0)
+check("...the page now says it is the expiry day", sH.status()["pair"]["expiry_today"])
+h_at(sH, 27, 11, 0, btst=30.0, hedge=20.0)
+h_at(sH, 27, 12, 0, btst=14.0, hedge=52.0)
+jH = stH.open_job()
+hH = jH["hedge"]
+check("52 on the expiry day: the hedge's target fills at 51.00 - closed, a target hit, 20 x; the BTST still open",
+      hH["status"] == "closed" and hH["result"]["target_hit"] and hH["result"]["exit_price"] == 51.0
+      and hH["result"]["times"] == 20.0 and jH["status"] == "open", str(hH.get("result"))[:300])
+check("...its net = (51 - 2.55) x 1,235 less charges",
+      0 < (51 - 2.55) * 1235 - hH["result"]["net_pnl"] < 300 and hH["result"]["gross_pnl"] == round((51 - 2.55) * 1235, 2),
+      str(hH["result"]))
+check("...said on Telegram", any("HEDGE CLOSED" in x and "target" in x for x in sentH))
+h_at(sH, 27, 15, 30, btst=12.0)
+jH = stH.get_job(jH["job_id"])
+pairH = sH.status()["pair"]
+check("15:30: the BTST out at market (time exit); the top shows both nets and the total",
+      jH["status"] == "closed" and pairH["btst"]["net"] and pairH["total"] == round(
+          jH["result"]["net_pnl"] + jH["hedge"]["result"]["net_pnl"], 2), str(pairH)[:200])
+allH = stH.recent_jobs(10)
+capH = stats.capital(allH, 200000, "paper")
+sumH = stats.summary(allH, "paper")
+check("the capital counts the hedge's net too (two entries: the hedge, the BTST)",
+      capH["trades"] == 2 and any(x["hedge"] for x in capH["curve"])
+      and capH["net"] == round(jH["result"]["net_pnl"] + jH["hedge"]["result"]["net_pnl"], 2), str(capH["curve"])[:300])
+check("...the statistics keep them apart: 1 hedge, 1 hit, its net; BTST + hedges together",
+      sumH["hedges"] == 1 and sumH["hedge_target_hits"] == 1 and sumH["hedge_net"] == jH["hedge"]["result"]["net_pnl"]
+      and sumH["with_hedges_net"] == round(sumH["net_pnl"] + sumH["hedge_net"], 2) and sumH["trades"] == 1)
+rowD = [r for r in stats.by_day(allH) if r.get("job_id") == jH["job_id"]][0]
+check("...the trades table's row carries the hedge", rowD["hedge"]["status"] == "closed"
+      and rowD["hedge"]["pnl"] == jH["hedge"]["result"]["net_pnl"])
+
+# not hit: out at 15:30 with the BTST
+sH, stH, bH, lgH, sentH = h_entry(91)
+h_at(sH, 27, 9, 15, btst=95.0, hedge=2.0, sec=5)
+h_at(sH, 27, 15, 29, btst=60.0, hedge=4.0)
+check("15:29: still open", stH.open_job()["hedge"]["status"] == "open")
+h_at(sH, 27, 15, 30, btst=60.0, hedge=4.1)
+jH = stH.recent_jobs(1)[0]
+hH = jH["hedge"]
+tgt = hH["target_order"]
+check("15:30 not hit: the target cancelled, the 1,235 sold at market at 4.10 (time exit) - with the BTST",
+      hH["status"] == "closed" and hH["result"]["exit_reason"] == "time_exit" and hH["result"]["exit_price"] == 4.1
+      and hH["result"]["qty"] == 1235 and bH.orders[tgt["order_id"]]["status"] == "cancelled"
+      and jH["status"] == "closed" and jH["result"]["exit_reason"] == "time_exit", str(hH.get("result"))[:200])
+check("...the paper account holds none of it", bH.net_qty(hH["contract"]) == 0)
+
+# the target refused (above the upper circuit): tried again every 5 minutes; the price there: sold at market
+REFUSE = {"n": 2}
+
+
+def refuse_hedge_target(b_):
+    real = b_.place_limit_sell
+
+    def f(c, q, p):
+        if c.get("role") == "hedge" and REFUSE["n"] > 0:
+            REFUSE["n"] -= 1
+            return dict(ok=False, error="price above the upper circuit", status="rejected", side="SELL")
+        return real(c, q, p)
+    b_.place_limit_sell = f
+
+
+PX.clear()
+PX.update(PE_PX)
+at(2026, 10, 26, 15, 18)
+PRICE["ltp"] = 100.0
+sR, stR, bR, lgR, sentR = hdesk()
+refuse_hedge_target(bR)
+sR.on_message(msg(92, SAMPLE, 15, 18, day=26))
+sR.step()
+hR = stR.open_job()["hedge"]
+check("the hedge's target refused (above the upper circuit): bought all the same, the refusal said once on Telegram",
+      hR["status"] == "open" and not hR["target_order"]["ok"] and hR["target_tries"] == 1
+      and sum("hedge target" in x and "refused" in x for x in sentR) == 1)
+h_at(sR, 26, 15, 21)
+check("...3 minutes later: not tried again yet", stR.open_job()["hedge"]["target_tries"] == 1)
+h_at(sR, 26, 15, 23, sec=30)
+hR = stR.open_job()["hedge"]
+check("...5 minutes: tried again (refused again - not said on Telegram again)", hR["target_tries"] == 2
+      and not hR["target_order"]["ok"] and sum("hedge target" in x and "refused" in x for x in sentR) == 1)
+h_at(sR, 26, 15, 28, sec=40)
+hR = stR.open_job()["hedge"]
+check("...5 minutes more: placed (try 3), resting", hR["target_tries"] == 3 and hR["target_order"]["ok"]
+      and bR.orders[hR["target_order"]["order_id"]]["status"] == "open"
+      and [x["ok"] for x in hR["target_history"]] == [False, False, True])
+REFUSE["n"] = 99
+h_at(sR, 27, 9, 15, btst=95.0, hedge=2.0, sec=5)
+hR = stR.open_job()["hedge"]
+check("the next morning the new target is refused too", not hR["target_order"]["ok"] and hR["target_tries"] == 4)
+h_at(sR, 27, 9, 17, hedge=51.5)
+hR = stR.open_job()["hedge"]
+check("...and the price reaches 51.00 with no order at the exchange: sold at market at once (target, watched)",
+      hR["status"] == "closed" and hR["result"]["exit_reason"] == "target (watched)"
+      and hR["result"]["exit_price"] == 51.5 and hR["result"]["target_hit"], str(hR.get("result"))[:200])
+
+# none inside the band: the top raised 5
+sE, stE, bE, lgE, sentE = h_entry(93, px={"P22700": 60.0, "P22600": 13.5, "P22500": 11.0, "P22400": 0.9})
+hE = stE.open_job()["hedge"]
+check("no PE within Rs 2.5-10: the band raised to Rs 2.5-15 - 22,500 PE @ 11, 4 lots (Rs 2,860 within Rs 3,250)",
+      hE["status"] == "open" and hE["extended"] and hE["band_used"] == [2.5, 15.0] and hE["position"]["avg_price"] == 11.0
+      and hE["position"]["qty"] == 260 and hE["target_price"] == 220.0)
+sE, stE, bE, lgE, sentE = h_entry(94, px={"P22700": 60.0, "P22600": 16.0, "P22400": 1.0})
+jE = stE.open_job()
+check("none even within Rs 2.5-15: no hedge - said why; the BTST goes on as it is",
+      jE["hedge"]["status"] == "skipped" and "nor up to Rs 15" in jE["hedge"]["reason"] and jE["status"] == "open"
+      and jE["target_price"] == 210.0 and any("expiry hedge" in x and "not bought" in x for x in sentE))
+sE, stE, bE, lgE, sentE = h_entry(95, px={"P22400": 14.0}, cfg={"lots": 1})
+jE = stE.open_job()
+check("one lot above the cap (Rs 6,500 BTST - Rs 812.50; 65 x 14 = Rs 910): no hedge",
+      jE["hedge"]["status"] == "skipped" and "is above Rs 812" in jE["hedge"]["reason"], jE["hedge"].get("reason"))
+sE, stE, bE, lgE, sentE = h_entry(96, quotes=False)
+check("no quote source: no hedge, said", stE.open_job()["hedge"]["status"] == "skipped")
+check("...a skipped hedge on the page's top: its reason", sE.status()["pair"]["hedge"]["status"] == "skipped")
+sE, stE, bE, lgE, sentE = h_entry(97, day=23)
+jE = stE.open_job()
+check("not the expiry case (the 27 Oct option bought Fri 23 Oct - the next session is Mon 26): no hedge at all",
+      "hedge" not in jE and jE["status"] == "open" and sE.status()["pair"] is None)
+sE, stE, bE, lgE, sentE = h_entry(98, cfg={"hedge_enabled": False})
+check("hedge_enabled false: no hedge", "hedge" not in stE.open_job())
+
+# a PE BTST buys a CE
+SAMPLE_PE = SAMPLE.replace("Call", "Put")
+sP, stP, bP, lgP, sentP = h_entry(99, px={"C23000": 30.0, "C23100": 12.0, "C23200": 6.5, "C23300": 3.05,
+                                          "C23400": 1.5, "C23500": 0.7},
+                                  model=Model(dict(GOOD, side="PE")), text=SAMPLE_PE)
+jP = stP.open_job()
+check("a PE BTST: the hedge is a CE - 23,300 CE @ 3.05 (the cheapest within Rs 2.5-10), 16 lots",
+      jP["contract"]["side"] == "PE" and jP["hedge"]["side"] == "CE" and jP["hedge"]["contract"]["strike"] == 23300.0
+      and jP["hedge"]["position"]["avg_price"] == 3.05 and jP["hedge"]["position"]["qty"] == 16 * 65
+      and jP["hedge"]["target_price"] == 61.0, str(jP.get("hedge", {}).get("position")))
+
+# a restart (paper): the hedge and its resting target taken back
+sH, stH, bH, lgH, sentH = h_entry(100)
+hH = stH.open_job()["hedge"]
+b5 = PaperBtstBroker(lambda c: PX.get(str(c["token"])) if c.get("role") == "hedge" else PRICE["ltp"],
+                     log=lambda *_: None, today=lambda: CLOCK["t"].date())
+sH.broker = b5
+sH.resume()
+check("a restart (paper): the open hedge and its resting target taken back",
+      b5.net_qty(hH["contract"]) == 1235 and b5.orders[hH["target_order"]["order_id"]]["price"] == 51.0
+      and b5.orders[hH["target_order"]["order_id"]]["side"] == "SELL")
+h_at(sH, 26, 15, 30, hedge=52.0)
+check("...and fills it on the next look", stH.open_job()["hedge"]["status"] == "closed")
+
+# a live hedge on a switch to paper: sold first, like the live BTST
+sL, stL, bL, lgL, sentL = h_entry(101, broker_cls=CountingLive)
+jL = stL.open_job()
+check("a live desk: the BTST and its hedge are live", jL["mode"] == "live" and jL["hedge"]["mode"] == "live")
+r_ = MODES.switch(sL, "paper", log=lambda *_: None)
+check("switch to paper without the exit: refused", not r_["ok"] and r_.get("need_exit"))
+at(2026, 10, 26, 15, 25)
+r_ = MODES.switch(sL, "paper", exit_trade=True, make_broker=lambda m: PaperBtstBroker(
+    lambda c: PRICE["ltp"], log=lambda *_: None, today=lambda: CLOCK["t"].date()), log=lambda *_: None)
+jL = stL.get_job(jL["job_id"])
+check("...with it: the BTST and the hedge both sold at market, then paper",
+      r_["ok"] and jL["status"] == "closed" and jL["hedge"]["status"] == "closed"
+      and jL["hedge"]["result"]["exit_reason"] == "mode_switch_exit" and sL.broker.mode == "paper", str(r_))
+
+# the live quotes for the strikes: getMarketData LTP, 50 a call
+class QApi:
+    def __init__(self):
+        self.calls = []
+
+    def getMarketData(self, mode, et):
+        self.calls.append((mode, {k: list(v) for k, v in et.items()}))
+        if len(self.calls) == 2:
+            raise RuntimeError("rate limited")
+        return {"status": True, "data": {"fetched": [{"symbolToken": t, "ltp": 1.0 + int(t) / 1000.0}
+                                                     for v in et.values() for t in v], "unfetched": []}}
+
+
+qa = QApi()
+qb = AngelBtstBroker(qa, sleep=lambda s: None, log=lambda *_: None)
+cs = [{"token": str(i), "exchange": "NFO"} for i in range(120)]
+qr = qb.quotes(cs)
+check("live: the strikes' prices 50 a call (120 -> 3 calls, LTP mode); a call that fails is left out, not raised",
+      len(qa.calls) == 3 and all(m == "LTP" for m, _ in qa.calls) and [len(e["NFO"]) for _, e in qa.calls] == [50, 50, 20]
+      and len(qr) == 70 and qr["0"] == 1.0 and "60" not in qr)
+
+# the paper fill and the price of the hedge never move the BTST's watch
+at(2026, 10, 26, 15, 20)
+QUOTE.update(ltp=100.0, high=101.0)
+wH = watch()
+HC = dict(H.chain(HMASTER, "NIFTY", "PE", "2026-10-27")[2])
+SIDEQ = {"ltp": 2.55, "high": 3.0}
+wH.rest_quote = lambda c: dict(SIDEQ) if c.get("role") == "hedge" else dict(QUOTE)
+pbH = PaperBtstBroker(wH.price, log=lambda *_: None, watch=wH, today=lambda: CLOCK["t"].date(), side_ltp=wH.side_price)
+tB = pbH.place_limit_sell(C, 260, 210.0)
+QUOTE.update(ltp=150.0, high=160.0)
+pbH.ltp(C)
+tH = pbH.place_limit_sell(HC, 1235, 51.0)
+check("paper: the hedge priced by its own side price (2.55); the BTST's watch still on its contract, its peak "
+      "160 (its new day high)", pbH.ltp(HC) == 2.55 and wH.token == str(C["token"]) and wH.peak() == 160.0,
+      str(wH.state()))
+SIDEQ.update(ltp=40.0, high=55.0)
+for v in wH.side.values():
+    v["rest_at"] = 0.0
+pbH.ltp(HC)
+check("...a new day high 55 after its target went in: the hedge's target fills at 51 - the BTST's (210) does not",
+      pbH.order_state(tH)["status"] == "complete" and pbH.order_state(tB)["status"] == "open"
+      and wH.side_peak(HC) == 55.0, str(wH.side))
 
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

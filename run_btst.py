@@ -174,7 +174,8 @@ def main():
     def make_broker(mode):
         log(f"broker: {mode.upper()}" + (" - real orders, CARRYFORWARD" if mode == "live"
                                         else " - simulated fills at the live price (websocket ticks)"), area="mode")
-        return rest if mode == "live" else PaperBtstBroker(prices.price, log=BOOK.log, watch=prices)
+        return rest if mode == "live" else PaperBtstBroker(prices.price, log=BOOK.log, watch=prices,
+                                                           side_ltp=prices.side_price)
 
     notifier = None
     alert_channel = str(env.get("TELEGRAM_CHANNEL_NAME", "")).strip()
@@ -206,7 +207,8 @@ def main():
 
     strategy = BtstStrategy(cfg, store, make_broker(mode), master, llm, channel, log=BOOK.log,
                             notifier=notifier, cost_model=CostModel.load(), prices=prices,
-                            recorder=TickRecorder() if cfg.get("record_ticks", True) else None, candles=candles)
+                            recorder=TickRecorder() if cfg.get("record_ticks", True) else None, candles=candles,
+                            quotes=rest.quotes)
     strategy.resume()
     lock = threading.Lock()
 

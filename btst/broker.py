@@ -82,6 +82,34 @@ class AngelBtstBroker:
         q = self.quote(c)
         return q["ltp"] if q else None
 
+    def quotes(self, contracts, batch=50, gap=0.12):
+        """{token: ltp} for many contracts - getMarketData LTP, 50 a call (the expiry
+        hedge's strikes). A batch that fails is left out (logged)."""
+        by = {}
+        for c in contracts:
+            by.setdefault(c["exchange"], []).append(str(c["token"]))
+        flat = [(ex, t) for ex, toks in by.items() for t in toks]
+        out = {}
+        for i in range(0, len(flat), batch):
+            part = {}
+            for ex, t in flat[i:i + batch]:
+                part.setdefault(ex, []).append(t)
+            if i:
+                self.sleep(gap)                     # Angel's quote limit: 10 a second
+            try:
+                r = self.api.getMarketData("LTP", part) or {}
+            except Exception as e:
+                self.log(fmt("WARN", "broker", f"quotes ({sum(len(v) for v in part.values())} tokens) failed: {e!r}"))
+                continue
+            if not (isinstance(r, dict) and r.get("status") and r.get("data")):
+                self.log(fmt("WARN", "broker", f"quotes refused: {(r or {}).get('message') if isinstance(r, dict) else r}"))
+                continue
+            for row in r["data"].get("fetched") or []:
+                v = _num(row.get("ltp"))
+                if v > 0:
+                    out[str(row.get("symbolToken"))] = v
+        return out
+
     def funds(self):
         from run_bot import live_funds
         v, src = live_funds(self.api)
@@ -417,16 +445,22 @@ class PaperBtstBroker:
     job's from MongoDB."""
     mode = "paper"
 
-    def __init__(self, ltp_fn, funds=1e9, log=print, watch=None, today=None):
+    def __init__(self, ltp_fn, funds=1e9, log=print, watch=None, today=None, side_ltp=None):
         from arb.instruments import now_ist
         self.ltp_fn, self._funds, self.log, self.watch = ltp_fn, funds, log, watch
+        # the expiry hedge's contract (role "hedge"): priced by side_ltp, its own peak - the open
+        # job's watch (ltp_fn, mark, peak) never moves to it (owner, 26 Nov 2026)
+        self.side_ltp = side_ltp
         self.today = today or (lambda: now_ist().date())
         self.orders, self.pos, self.n = {}, {}, 0
         self.run = format(int(time.time()) % 1_000_000, "x")    # ids unique across restarts
 
     def ltp(self, c):
-        v = self.ltp_fn(c)
+        v = self.side_ltp(c) if (c.get("role") == "hedge" and self.side_ltp is not None) else self.ltp_fn(c)
         return float(v) if v and v > 0 else None
+
+    def _side(self, c):
+        return c.get("role") == "hedge" and self.watch is not None and hasattr(self.watch, "side_mark")
 
     def funds(self):
         return self._funds
@@ -476,7 +510,9 @@ class PaperBtstBroker:
             self.log(fmt("TRADE", "broker", f"paper {oid} SELL {c['symbol']} x{qty} LIMIT {price:.2f}: the price "
                                             f"is already {ltp} - filled at once @ {ltp}"))
             return dict(out, status="complete")
-        if self.watch is not None:
+        if self._side(c):
+            self.watch.side_mark(c)
+        elif self.watch is not None and c.get("role") != "hedge":
             self.watch.mark()
         self.log(fmt("TRADE", "broker", f"paper {oid} SELL {c['symbol']} x{qty} LIMIT {price:.2f} resting "
                                         f"(LTP {ltp}; fills when a trade reaches {price:.2f})"))
@@ -529,7 +565,7 @@ class PaperBtstBroker:
                 self.watch.track(c)             # the contract first: a new one would forget the mark
                 self.watch.mark()
             note = f"target {to['order_id']} @ {job.get('target_price')} placed {d}"
-        for lt in (job.get("limit_topup") or {}, job.get("limit_topup2") or {}):   # two on the option's expiry day
+        for lt in (job.get("limit_topup") or {}, job.get("limit_topup2") or {}):   # limit_topup2: the old expiry rule
             if not (lt.get("ok") and lt.get("order_id") and not lt.get("final") and not lt.get("booked")):
                 continue
             from datetime import date
@@ -544,6 +580,29 @@ class PaperBtstBroker:
             note += f"; limit top-up {lt['order_id']} BUY x{lt['qty']} @ {lt['price']}"
         self.log(fmt("INFO", "broker", f"paper: adopted {job['job_id']} after the restart - {c['symbol']} "
                                        f"x{p['qty']}, {note} (a touch while the desk was down is not seen)"))
+
+    def adopt_hedge(self, job):
+        """After a restart: an open expiry hedge's position and its resting target, from MongoDB."""
+        h = job.get("hedge") or {}
+        c, p = h.get("contract"), h.get("position")
+        if h.get("status") != "open" or not c or not p:
+            return
+        self.pos[c["symbol"]] = int(p["qty"]) - int((h.get("exit_sold") or {}).get("qty") or 0)
+        to = h.get("target_order") or {}
+        note = "no resting target"
+        if to.get("ok") and to.get("order_id") and not to.get("final") and to.get("status") not in FINAL:
+            from datetime import date
+            try:
+                d = date.fromisoformat(str(to.get("at") or "")[:10])
+            except ValueError:
+                d = self.today()
+            self._new(c, "SELL", to["qty"], float(h.get("target_price") or to["price_sent"]), "DAY",
+                      oid=to["order_id"], day=d)
+            if self._side(c) and d == self.today():
+                self.watch.side_mark(c)
+            note = f"target {to['order_id']} @ {h.get('target_price')} placed {d}"
+        self.log(fmt("INFO", "broker", f"paper: adopted the expiry hedge of {job['job_id']} after the restart - "
+                                       f"{c['symbol']} x{self.pos[c['symbol']]}, {note}"))
 
     def order_state(self, order):
         oid = order.get("order_id")
@@ -568,7 +627,10 @@ class PaperBtstBroker:
                 self.log(fmt("INFO", "broker", f"paper {oid} expired at the close of {o['day']} (a DAY order)"))
             else:
                 ltp = self.ltp(o["contract"])
-                peak = self.watch.peak() if self.watch is not None else None
+                if self._side(o["contract"]):
+                    peak = self.watch.side_peak(o["contract"])
+                else:
+                    peak = self.watch.peak() if self.watch is not None and o["contract"].get("role") != "hedge" else None
                 best = max([x for x in (ltp, peak) if x] or [0.0])
                 if best >= o["price"]:
                     self._fill(oid, o["price"])

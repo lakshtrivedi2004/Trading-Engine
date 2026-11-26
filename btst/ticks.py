@@ -71,6 +71,10 @@ class PriceWatch:
         self.feed_tokens = frozenset()
         self.on_tick = None             # (token, price, epoch seconds) for every price seen
         self.extra_poll_sec = 15.0
+        # an expiry hedge's contract (owner, 26 Nov 2026): its own price and its own peak, beside the
+        # open job's - never through track(), which would make it the watched one
+        self.side = {}                  # token -> {ltp, high, at, source, marked, base_high, top, rest_at}
+        self.side_poll_sec = 3.0
 
     # ── what was seen ───────────────────────────────────────────────────────
     def see(self, token, ltp, high, source):
@@ -88,6 +92,9 @@ class PriceWatch:
                 self.on_tick(token, round(float(ltp), 2), time.time())
             except Exception:
                 pass                                # recording never stops the price
+        s = self.side.get(token)
+        if s is not None:
+            self._side_see(s, ltp, high, source)
         if token != self.token:
             return
         # to the paisa: the socket's paise x 0.01 (358.65000000000003) and the LTP
@@ -113,6 +120,55 @@ class PriceWatch:
                 elif high > self.base_high:
                     self.top = max(self.top or 0.0, high)   # a new day high: traded after the mark
                     self.base_high = high
+
+    # ── a side contract (the expiry hedge) ─────────────────────────────────
+    def _side_see(self, s, ltp, high, source):
+        ltp, high = round(float(ltp or 0), 2), round(float(high or 0), 2)
+        with self.lock:
+            if ltp > 0:
+                s.update(ltp=ltp, at=self.clock(), source=source)
+            if high > 0:
+                s["high"] = high
+            if s.get("marked") != self.today():
+                return
+            if ltp > 0:
+                s["top"] = max(s.get("top") or 0.0, ltp)
+            if high > 0:
+                if s.get("base_high") is None:
+                    s["base_high"] = high
+                elif high > s["base_high"]:
+                    s["top"] = max(s.get("top") or 0.0, high)
+                    s["base_high"] = high
+
+    def side_price(self, c):
+        """Contract c's latest price, the open job's watch untouched: its websocket tick
+        (it is in `extra`) if fresh, else an LTP call at most every side_poll_sec."""
+        tok = str(c["token"])
+        s = self.side.setdefault(tok, {})
+        now = self.clock()
+        fresh = s.get("source") == "websocket" and s.get("at") and now - s["at"] <= self.ws_fresh_sec
+        if not fresh and self.rest_quote and now - (s.get("rest_at") or 0.0) >= self.side_poll_sec:
+            s["rest_at"] = now
+            self.rest_calls += 1
+            q = self.rest_quote(c)
+            if q and q.get("ltp"):
+                self._side_see(s, float(q["ltp"]), float(q.get("high") or 0), "ltp call")
+        if s.get("at") and now - s["at"] <= self.stale_sec:
+            return s.get("ltp")
+        return None
+
+    def side_mark(self, c):
+        """From now on, keep contract c's highest price (its target went in)."""
+        s = self.side.setdefault(str(c["token"]), {})
+        with self.lock:
+            fresh = s.get("at") and self.clock() - s["at"] <= self.stale_sec
+            s.update(marked=self.today(), base_high=s.get("high") if fresh else None, top=None)
+
+    def side_peak(self, c):
+        """Contract c's highest price since side_mark(), or None."""
+        s = self.side.get(str(c["token"])) or {}
+        with self.lock:
+            return s.get("top") if s.get("marked") == self.today() else None
 
     def mark(self):
         """From now on, keep the highest price traded (a target order went in)."""

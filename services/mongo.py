@@ -111,6 +111,10 @@ class MongoStore:
         return self.jobs.find_one({"trade_date": trade_date,
                                    "status": {"$nin": ["rejected", "parked"]}}, {"_id": 0})
 
+    def hedge_jobs(self):
+        """Jobs whose expiry hedge is still open (btst/strategy.py, owner 26 Nov 2026)."""
+        return list(self.jobs.find({"hedge.status": "open"}, {"_id": 0}))
+
     def recording_jobs(self):
         """Trades whose prices are still being recorded (btst/recorder.py)."""
         return list(self.jobs.find({"recording.status": "recording"}, {"_id": 0}))

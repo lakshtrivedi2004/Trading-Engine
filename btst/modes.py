@@ -7,6 +7,8 @@ page (owner, 6 Nov 2026).
                                     the trade is sold at market now - in market
                                     hours - and closed, then the switch. Without
                                     it, or with the market shut, nothing changes.
+                                    A live expiry hedge still open (its BTST
+                                    closed or not) is sold the same way first.
     PAPER -> LIVE                   switch at once. An open paper trade is
                                     parked: its position, target and P&L saved,
                                     no longer managed, not counted against live
@@ -60,6 +62,23 @@ def switch(strategy, to, exit_trade=False, make_broker=None, save_mode=None, not
         elif job:                               # an open paper trade: saved, set aside
             strategy.park(job, f"switched to {to.upper()}")
             notes.append(f"the paper trade {job['contract']['symbol']} is parked (saved; it resumes on PAPER)")
+        hedges = [j for j in strategy.store.hedge_jobs() if (j.get("hedge") or {}).get("mode") == "live"] \
+            if cur == "live" and hasattr(strategy.store, "hedge_jobs") else []
+        for hj in hedges:                       # a live expiry hedge: sold first, like a live trade
+            hsym = hj["hedge"]["contract"]["symbol"]
+            if not exit_trade:
+                log(fmt("WARN", "mode", f"switch to {to.upper()} refused - the live expiry hedge {hsym} is open"))
+                return {"ok": False, "need_exit": True, "job_id": hj["job_id"], "symbol": hsym,
+                        "qty": hj["hedge"]["position"]["qty"],
+                        "error": f"a LIVE expiry hedge is open ({hsym}) - sell it at market first, or stay LIVE"}
+            if not strategy._market_open(strategy.now()):
+                return {"ok": False, "error": f"the market is closed - the live expiry hedge {hsym} can only be sold "
+                                              f"in market hours; still LIVE"}
+            log(fmt("TRADE", "mode", f"switch to {to.upper()}: selling the live expiry hedge {hsym} at market first"))
+            if not strategy.hedge_exit_now(hj, "mode_switch_exit"):
+                return {"ok": False, "error": f"the market sell of the hedge {hsym} did not complete - still LIVE; "
+                                              f"see the log and the Angel app"}
+            notes.append(f"the live expiry hedge {hsym} was sold at market")
         if save_mode:
             save_mode(to)
         if make_broker:
@@ -70,6 +89,8 @@ def switch(strategy, to, exit_trade=False, make_broker=None, save_mode=None, not
             j = strategy.unpark("paper")
             if j:
                 notes.append(f"the parked paper trade {j['contract']['symbol']} resumed")
+        if hasattr(strategy, "adopt_hedges"):
+            strategy.adopt_hedges()             # the new broker takes its mode's open hedges back
         log(fmt("WARN" if to == "live" else "INFO", "mode",
                 f"mode switched {cur.upper()} -> {to.upper()}" + (f" ({'; '.join(notes)})" if notes else "")))
         if notify:
