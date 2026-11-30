@@ -238,6 +238,14 @@ class BtstStrategy:
             except Exception as e:
                 self._log("telegram", f"alert not sent: {e!r}", "WARN")
 
+    def ai_models(self):
+        """The models that read a signal, in turn: ai_model, then ai_fallback_models (no repeats)."""
+        out = []
+        for m in [self.c("ai_model")] + list(self.c("ai_fallback_models", []) or []):
+            if m and str(m) not in out:
+                out.append(str(m))
+        return out
+
     def _history(self, jid, kind, **fields):
         """One line of the job's target history (placed, amo, trail, cancel ...)."""
         try:
@@ -299,16 +307,22 @@ class BtstStrategy:
                 self._log("message", f"#{m['id']} ({posted:%H:%M:%S}) already read before - skipped")
                 continue
             self._log("message", f"#{m['id']} posted {posted:%H:%M:%S}: {_first_line(m['text'])}")
+            models = self.ai_models()
             if self.llm is not None and S.has_markers(m["text"], tuple(self.c("markers", ["BTST", "Disclaimer"]))):
-                self._log("ai", f"#{m['id']} has the markers - asking {self.c('ai_model') or 'the model'} to read it")
+                self._log("ai", f"#{m['id']} has the markers - asking {' then '.join(models) or 'the model'} "
+                                f"to read it")
             t0 = time.time()
-            res = S.parse(m["text"], llm=self.llm, model=self.c("ai_model"),
+            res = S.parse(m["text"], llm=self.llm, model=models or None,
                           markers=tuple(self.c("markers", ["BTST", "Disclaimer"])),
                           ai_fallback_regex=bool(self.c("ai_fallback_regex", True)),
                           thinking=self.c("ai_thinking", "low"))
             ai = res.get("ai") or {}
+            for err in ai.get("failed_first") or []:
+                self._log("ai", f"#{m['id']} {err} - the next model asked", "WARN")
             if "answer" in ai:
-                self._log("ai", f"#{m['id']} model answered in {time.time() - t0:.1f}s: {ai['answer']}")
+                mdl = (ai.get("meta") or {}).get("model")
+                self._log("ai", f"#{m['id']} model answered{f' ({mdl})' if mdl else ''} in "
+                                f"{time.time() - t0:.1f}s: {ai['answer']}")
             elif "error" in ai:
                 self._log("ai", f"#{m['id']} model call failed: {ai['error']}", "WARN")
             strict = S.strict_read(m["text"])

@@ -100,17 +100,22 @@ class DailyMaster:
 
 
 def make_llm(cfg, env):
+    # each call: ai_timeout_sec, tried 1 + ai_max_retries times - then the next of
+    # ai_fallback_models (btst/signal.py), then the pattern read
+    retries, timeout = int(cfg.get("ai_max_retries", 1)), float(cfg.get("ai_timeout_sec", 60))
     try:
         if str(cfg.get("ai_provider", "gemini_api")) == "vertex":
             from services.vertex_ai_mime import VertexAILLM
-            return VertexAILLM(max_retries=1, timeout_sec=60)
+            return VertexAILLM(max_retries=retries, timeout_sec=timeout)
         from services.vertex_ai_mime import GeminiAPILLM
         key = str(env.get("GEMINI_API_KEY", "")).strip()
         if not key:
             log("GEMINI_API_KEY is not set: signals are read by the strict pattern alone", "WARN", "ai")
             return None
-        llm = GeminiAPILLM(api_key=key, model_name=cfg.get("ai_model"), max_retries=1, timeout_sec=60)
-        log(f"model client ready: Gemini API, {cfg.get('ai_model')}", area="ai")
+        llm = GeminiAPILLM(api_key=key, model_name=cfg.get("ai_model"), max_retries=retries, timeout_sec=timeout)
+        log(f"model client ready: Gemini API, {' then '.join([cfg.get('ai_model')] + list(cfg.get('ai_fallback_models') or []))}"
+            f" ({timeout:g} s a call, {1 + retries} tr{'y' if retries == 0 else 'ies'} each; then the template read)",
+            area="ai")
         return llm
     except Exception as e:
         log(f"no model client ({e!r}): signals are read by the strict pattern alone", "ERROR", "ai")

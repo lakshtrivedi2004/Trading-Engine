@@ -253,6 +253,45 @@ check("...unless ai_fallback_regex is off", not r["is_signal"])
 r = S.parse(SAMPLE, llm=Model(dict(GOOD, price=130)), ai_fallback_regex=False)
 check("...(off: a disagreement is no trade)", not r["is_signal"])
 
+
+class ChainModel:
+    """Answers as `answers[model_name]`: an exception raises, a dict answers."""
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def query_json(self, prompt, model_name=None, **k):
+        self.asked.append(model_name)
+        a = self.answers.get(model_name)
+        if isinstance(a, Exception):
+            raise a
+        return dict(a), {"model": model_name, "elapsed_s": 0.1, "cost_usd": 0}
+
+
+cm = ChainModel({"new-flash": RuntimeError("503 UNAVAILABLE"), "old-flash": GOOD})
+r = S.parse(SAMPLE, llm=cm, model=["new-flash", "old-flash"], ai_fallback_regex=False)
+check("the models in turn (30 Nov 2026): the first down (503), the next reads the signal",
+      r["is_signal"] and r["parsed_by"] == "ai" and cm.asked == ["new-flash", "old-flash"]
+      and r["ai"]["meta"]["model"] == "old-flash" and "new-flash: RuntimeError" in r["ai"]["failed_first"][0],
+      f"{cm.asked} {r['reason'][:80]}")
+cm = ChainModel({"new-flash": GOOD, "old-flash": RuntimeError("never asked")})
+r = S.parse(SAMPLE, llm=cm, model=["new-flash", "old-flash"])
+check("...the first answers: the next is never asked", r["parsed_by"] == "ai" and cm.asked == ["new-flash"]
+      and "failed_first" not in r["ai"])
+cm = ChainModel({"new-flash": RuntimeError("503"), "old-flash": RuntimeError("504 DEADLINE_EXCEEDED")})
+r = S.parse(SAMPLE, llm=cm, model=["new-flash", "old-flash"])
+check("...all of them down: the template read stands in, both errors kept",
+      r["is_signal"] and r["parsed_by"] == "template" and cm.asked == ["new-flash", "old-flash"]
+      and "new-flash: RuntimeError: 503" in r["ai"]["error"] and "old-flash: RuntimeError: 504" in r["ai"]["error"],
+      r["reason"][:120])
+cm = ChainModel({None: GOOD})
+r = S.parse(SAMPLE, llm=cm, model=None)
+check("...no model named: the client's own model, asked once", r["parsed_by"] == "ai" and cm.asked == [None])
+import json as _json
+cfg_ai = _json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "btst.json")))
+check("config: gemini-3.8-flash first, gemini-3-flash-preview after it, 12 s a call, no retry",
+      cfg_ai["ai_model"] == "gemini-3.8-flash" and cfg_ai["ai_fallback_models"] == ["gemini-3-flash-preview"]
+      and cfg_ai["ai_timeout_sec"] == 12 and cfg_ai["ai_max_retries"] == 0)
+
 REAL = [
     ('2026-05-15 15:23:46', '#BTST TRADE ☄️☄️\nNIFTY 23600 Put Buy 145++\n\n🕯 Target\xa0\xa0 170\xa0\xa0 200\xa0\xa0\xa0230+\n\nDisclaimer - Only for Educational Purposes'),
     ('2026-05-18 15:26:31', '#BTST TRADE ☄️☄️\nNIFTY 23650 Call Buy 95++\n\n🕯 Target\xa0\xa0 115\xa0\xa0 140\xa0\xa0\xa0175+\n\nDisclaimer - Only for Educational Purposes'),

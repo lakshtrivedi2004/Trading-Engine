@@ -12,7 +12,9 @@ October 2026 - a photo whose caption is):
    default "BTST" and "Disclaimer"); anything else is not a signal and is
    never sent to the model.
 2. The model (Gemini, services/vertex_ai_mime.py) answers in JSON: whether it
-   is a BTST signal, and {indices, strike_price, side, price}.
+   is a BTST signal, and {indices, strike_price, side, price}. config
+   "ai_model" first, then each of "ai_fallback_models" if it errors or times
+   out ("ai_timeout_sec" a call, owner 30 Nov 2026).
 3. A pattern read of the same text checks it - and stands in when the model
    fails (ai_fallback_regex, owner 23 Oct 2026):
      strict_read    "<INDEX> <strike> <Call|Put|CE|PE> ... Buy <price>" on a
@@ -174,12 +176,25 @@ def parse(text, llm=None, model=None, markers=("BTST", "Disclaimer"), ai_fallbac
     ai, ai_err = None, None
     if llm is None:
         return stand_in("no model configured")
-    try:
-        ai, meta = llm.query_json("MESSAGE:\n" + str(text), schema=SCHEMA, system_instruction=SYSTEM,
-                                  model_name=model, thinking_level=thinking)
+    # `model`: one name, or the models in turn (owner, 30 Nov 2026: a model that errors
+    # or times out - 503 / 504 - hands the message to the next; all of them down: the
+    # pattern read stands in)
+    models = [m for m in (model if isinstance(model, (list, tuple)) else [model])] or [None]
+    errors = []
+    for mdl in models:
+        try:
+            ai, meta = llm.query_json("MESSAGE:\n" + str(text), schema=SCHEMA, system_instruction=SYSTEM,
+                                      model_name=mdl, thinking_level=thinking)
+        except Exception as e:
+            err = f"{type(e).__name__}: {str(e)[:200]}"
+            errors.append(err if len(models) == 1 else f"{mdl}: {err}")
+            continue
         out["ai"] = {"answer": ai, "meta": {k: (meta or {}).get(k) for k in ("model", "elapsed_s", "cost_usd")}}
-    except Exception as e:
-        ai_err = f"{type(e).__name__}: {str(e)[:200]}"
+        if errors:
+            out["ai"]["failed_first"] = errors
+        break
+    else:
+        ai_err = " | ".join(errors)
         out["ai"] = {"error": ai_err}
         return stand_in(f"model unavailable ({ai_err})")
     if not isinstance(ai, dict) or not isinstance(ai.get("is_btst_signal"), bool):
