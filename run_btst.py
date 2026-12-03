@@ -48,6 +48,7 @@ from services.mongo import MongoStore                              # noqa: E402
 
 MODE_FILE = os.path.join(ROOT, ".btst_mode")
 PRINCIPAL_FILE = os.path.join(ROOT, ".btst_principal")
+ENABLED_FILE = os.path.join(ROOT, ".btst_enabled")     # "off": the desk OFF from the page (kept over restarts)
 CONFIG = os.path.join(ROOT, "config", "btst.json")
 READER_RETRY_SEC = 300.0
 BOOK = Logbook(path=os.path.join(ROOT, "btst.log"))
@@ -63,6 +64,14 @@ def read_mode():
     except OSError:
         m = ""
     return "live" if m == "live" else "paper"
+
+
+def read_enabled():
+    """The desk ON unless .btst_enabled says "off" (the page's ON / OFF button)."""
+    try:
+        return open(ENABLED_FILE).read().strip().lower() != "off"
+    except OSError:
+        return True
 
 
 def read_principal():
@@ -214,6 +223,10 @@ def main():
                             notifier=notifier, cost_model=CostModel.load(), prices=prices,
                             recorder=TickRecorder() if cfg.get("record_ticks", True) else None, candles=candles,
                             quotes=rest.quotes)
+    strategy.enabled = read_enabled()
+    if not strategy.enabled:
+        log(f"the desk is OFF ({ENABLED_FILE}) - no signal read or traded, the open trade left as it is, "
+            f"until it is turned ON on the page", "WARN", "desk")
     strategy.resume()
     lock = threading.Lock()
 
@@ -236,12 +249,22 @@ def main():
         return modes.set_principal(strategy, amount, save=save_principal,
                                    notify=notifier.send if notifier else None, log=BOOK.log)
 
+    def set_enabled(on):
+        log(f"desk {'ON' if on else 'OFF'} asked from the page", area="desk")
+        try:
+            with open(ENABLED_FILE, "w") as fh:
+                fh.write("on" if on else "off")
+        except OSError as e:
+            log(f"{ENABLED_FILE} not saved ({e!r}) - the switch holds until a restart", "ERROR", "desk")
+        return strategy.set_enabled(on, by="the page")
+
     def exit_now():
         log("exit of the open trade asked from the page", area="exit")
         return modes.exit_trade(strategy, log=BOOK.log)
 
     port = args.port or int(cfg.get("port", 9000))
-    web.serve(strategy, store, switch_mode, port=port, book=BOOK, set_principal=set_principal, exit_now=exit_now)
+    web.serve(strategy, store, switch_mode, port=port, book=BOOK, set_principal=set_principal, exit_now=exit_now,
+              set_enabled=set_enabled)
     log(f"BTST desk {mode.upper()} | page http://0.0.0.0:{port} (logs /logs) | "
         f"scan {cfg.get('scan_start')}-{cfg.get('scan_end')} | model {cfg.get('ai_model') if llm else 'none'}",
         area="start")
@@ -299,7 +322,7 @@ def main():
         if time.time() - beat_at >= float(cfg.get("heartbeat_sec", 300)):
             beat_at = time.time()
             j = store.open_job()
-            log(f"alive | {strategy.broker.mode.upper()} | reader {'up' if reader.is_alive() else 'DOWN'} | "
+            log(f"alive | {strategy.broker.mode.upper()}{'' if strategy.enabled else ' | DESK OFF'} | reader {'up' if reader.is_alive() else 'DOWN'} | "
                 f"{strategy.status_note} | open job {j['job_id'] + ' ' + j['status'] if j else 'none'} | "
                 f"{strategy.inbox.qsize()} message(s) queued", area="heartbeat")
         stop.wait(strategy.wait_sec())

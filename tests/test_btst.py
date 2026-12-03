@@ -4201,5 +4201,73 @@ check("...a new day high 55 after its target went in: the hedge's target fills a
       pbH.order_state(tH)["status"] == "complete" and pbH.order_state(tB)["status"] == "open"
       and wH.side_peak(HC) == 55.0, str(wH.side))
 
+section("30. The desk ON / OFF from the page, in place of stopping the service (owner, 3 Dec 2026)")
+s30, st30, b30, lg30, sent30 = day27(90)          # Thu 22 Oct 260 @ 100; Fri 23 Oct opened at 95, the limit buy resting
+j30 = st30.open_job()
+tgt30, lim30 = j30["target_order"]["order_id"], j30["limit_topup"]["order_id"]
+orders30 = len(b30.orders)
+at(2026, 10, 23, 15, 10)
+r30 = s30.set_enabled(False, by="the page")
+check("OFF: ok, said on Telegram with the open trade left as it is",
+      r30["ok"] and r30["changed"] and not s30.enabled
+      and any("desk OFF" in x and "left as it is" in x for x in sent30), str(sent30[-1:])[:200])
+st_30 = s30.status()
+check("...the status says OFF (the page's chip and note)", st_30["enabled"] is False
+      and "desk OFF since 15:10" in st_30["note"] and st_30["enabled_info"]["on"] is False, st_30["note"])
+at(2026, 10, 23, 15, 20)
+PRICE["ltp"] = 40.0                                  # -60%: a top-up at market if the desk were ON
+s30.on_message(msg(91, SAMPLE, 15, 20, day=23))
+s30.step()
+m91 = st30.messages.find_one({"msg_id": 91})
+check("OFF, 15:20: a signal posted in the window is put down as not read (desk_off) - no new job, no order",
+      m91 and m91["desk_off"] and not m91["is_signal"] and st30.open_job()["job_id"] == j30["job_id"]
+      and len(b30.orders) == orders30, str(m91 and m91.get("reason")))
+px26(15, 30, 96.5, s30)
+j_ = st30.get_job(j30["job_id"])
+check("OFF, 15:30: not sold (no time exit), the target and the limit buy left resting, no top-up",
+      j_["status"] == "open" and b30.orders[tgt30]["status"] == "open" and b30.orders[lim30]["status"] == "open"
+      and len(b30.orders) == orders30 and j_["position"]["qty"] == 260, j_["status"])
+check("...nothing managed: the pass waits poll_sec, not 1 s", not s30.managing and s30.wait_sec() == 3)
+r30b = s30.set_enabled(False)
+check("OFF twice: ok, nothing changed, nothing sent", r30b["ok"] and not r30b["changed"]
+      and sum("desk OFF" in x for x in sent30) == 1)
+http30 = web.serve(s30, st30, lambda to, exit_trade=False: {}, port=0, host="127.0.0.1",
+                   set_enabled=lambda on: s30.set_enabled(on, by="the page"))
+base30 = f"http://127.0.0.1:{http30.server_address[1]}"
+post30 = lambda u: _json.loads(urllib.request.urlopen(urllib.request.Request(base30 + u, method="POST"),
+                                                      timeout=10).read())
+page30 = urllib.request.urlopen(base30 + "/", timeout=10).read().decode()
+check("the page has the ON / OFF button (POST /api/enabled) and the DESK OFF chip",
+      "toggleDesk()" in page30 and "/api/enabled?on=" in page30 and "DESK OFF" in page30 and "Turn desk ON" in page30)
+try:
+    urllib.request.urlopen(urllib.request.Request(base30 + "/api/enabled?on=maybe", method="POST"), timeout=10)
+    bad30 = None
+except urllib.error.HTTPError as e:
+    bad30 = e.code
+check("...on= anything but 1 / 0: refused (400), still OFF", bad30 == 400 and not s30.enabled, str(bad30))
+at(2026, 10, 23, 15, 35)
+PRICE["ltp"] = 97.0
+on30 = post30("/api/enabled?on=1")
+s30.step()
+j_ = st30.get_job(j30["job_id"])
+check("ON from the page at 15:35: said on Telegram; the trade past its 15:30 exit sold at market at once",
+      on30["ok"] and on30["enabled"] and s30.enabled and any("desk ON" in x for x in sent30)
+      and j_["status"] == "closed" and j_["result"]["exit_reason"] == "time_exit"
+      and j_["result"]["exit_price"] == 97.0, str((j_.get("result") or {}).get("exit_reason")))
+s30.on_message(msg(91, SAMPLE, 15, 20, day=23))      # a restart's reader reads the last messages again
+s30.step()
+check("...the signal from while it was OFF is never taken (not on ON, not on a restart's re-read)",
+      st30.open_job() is None and not any(x.get("message", {}).get("msg_id") == 91 for x in st30.recent_jobs(10)),
+      str(st30.open_job() and st30.open_job()["job_id"]))
+http30.shutdown()
+
+s31, st31, b31, lg31, sent31 = day27(92)
+s31.set_enabled(False)
+at(2026, 10, 23, 10, 0)
+PRICE["ltp"] = 120.0
+x31 = modes.exit_trade(s31, log=lambda *_: None)
+check("OFF: the page's Exit trade still sells (an explicit ask)", x31["ok"] and x31["exit_price"] == 120.0
+      and st31.get_job(x31.get("job_id") or st31.recent_jobs(1)[0]["job_id"])["status"] == "closed", str(x31))
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

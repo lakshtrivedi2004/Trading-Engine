@@ -204,6 +204,8 @@ class BtstStrategy:
         self.last_status_log = 0.0
         self.window_said = {}           # day -> "open" / "closed" already logged
         self.status_note = "starting"
+        self.enabled = True                 # the desk ON / OFF from the page (set_enabled; .btst_enabled)
+        self.enabled_info = {}
 
     # ── settings and logging ────────────────────────────────────────────────
     def c(self, k, default=None, day=None):
@@ -2527,7 +2529,76 @@ class BtstStrategy:
 
     def step(self):
         with self.lock:
+            if not self.enabled:
+                self._off_pass()
+                return
             self._step()
+
+    def set_enabled(self, on, by="the page"):
+        """The desk ON / OFF (owner, 3 Dec 2026) - in place of stopping the service.
+        OFF: the page, the Telegram reader and the GIFT recorder keep running, but
+        nothing is traded - no signal read or taken, the open trade and any hedge
+        left exactly as they are (no exit, top-up, target change or AMO), the same as
+        a stopped service; the page's Exit trade button still works. ON: back to
+        normal - a trade whose exit day went by while OFF is sold at once (overdue)."""
+        on = bool(on)
+        with self.lock:                     # never in the middle of a pass
+            was = self.enabled
+            self.enabled = on
+            self.enabled_info = {"on": on, "at": self._ts(), "by": by}
+            if not on:
+                self.managing = self.hedging = False
+                if self.prices is not None:
+                    try:
+                        self.prices.stop()
+                    except Exception as e:
+                        self._log("price", f"websocket stop failed: {e!r}", "WARN")
+                self.status_note = self._off_note()
+        j = self.store.open_job()
+        held = (f" - the open trade {j['contract']['symbol']} x{j['position']['qty']} is left as it is "
+                f"(no exit, top-up, target change or AMO) until ON" if j and j.get("status") == "open" else "")
+        if on == was:
+            self._log("desk", f"desk already {'ON' if on else 'OFF'} (asked from {by})")
+        elif on:
+            self._say(f"🟢 desk ON (from {by}) - signals read {self.c('scan_start', '15:15')}-"
+                      f"{self.c('scan_end', '15:30')}, the open trade managed again", notify=True, area="desk",
+                      level="TRADE")
+        else:
+            self._say(f"🔴 desk OFF (from {by}) - no signal read or traded{held}", notify=True, area="desk",
+                      level="TRADE")
+        return {"ok": True, "enabled": on, "changed": on != was, "at": self.enabled_info["at"]}
+
+    def _off_note(self):
+        at = str(self.enabled_info.get("at") or "")
+        return (f"desk OFF{' since ' + at[11:16] if at else ''} - no signal read, the open trade left as it is; "
+                f"turn it ON on the page")
+
+    def _off_pass(self):
+        """The desk OFF: the messages that came are put down as not read (so turning it
+        ON, or a restart, never takes a signal from while it was OFF); nothing else."""
+        self.managing = self.hedging = False
+        self.status_note = self._off_note()
+        skipped = 0
+        while True:
+            try:
+                m = self.inbox.get_nowait()
+            except queue.Empty:
+                break
+            if not self._in_window(m["date"]) or self.store.message_seen(self.channel, m["id"]):
+                skipped += 1
+                continue
+            posted = self._ist(m["date"])
+            self._log("message", f"#{m['id']} posted {posted:%H:%M:%S} while the desk is OFF - not read: "
+                                 f"{_first_line(m['text'])}", "WARN")
+            try:
+                self.store.save_message({"channel": self.channel, "msg_id": m["id"],
+                                         "date": posted.isoformat(timespec="seconds"), "text": m["text"],
+                                         "is_signal": False, "reason": "the desk was OFF - not read",
+                                         "parsed_by": "", "signal": None, "ai": None, "desk_off": True,
+                                         "read_at": self._ts()})
+            except Exception as e:
+                self._log("mongo", f"#{m['id']} could not be saved: {e!r}", "ERROR")
+        return skipped
 
     def _step(self):
         for name, fn in (("window", self._window_edges), ("message", self._process_messages),
@@ -2577,6 +2648,7 @@ class BtstStrategy:
                 "market": SP.phase(self.cfg, self.now()),
                 "special_sessions": SP.upcoming(self.cfg, self.now().date()),
                 "note": self.status_note,
+                "enabled": self.enabled, "enabled_info": dict(self.enabled_info),
                 "window": f"{self.c('scan_start', '15:15')}-{self.c('scan_end', '15:30')}",
                 "gift_live": dict(self.gift_rec.live) if self.gift_rec is not None else None,
                 "open_job": _no_channel(j), "jobs": [_no_channel(x) for x in jobs],

@@ -53,6 +53,7 @@ PAGE = r"""<!DOCTYPE html>
   .chip.ok i{background:var(--up)} .chip.bad i{background:var(--down)} .chip.mid i{background:var(--warn)}
   .chip.live{background:var(--down);border-color:var(--down);color:#fff;font-weight:600}
   .chip.paper{font-weight:600}
+  .chip.off{background:var(--warn);border-color:var(--warn);color:#000;font-weight:700}
   .chip.ce{color:var(--up);border-color:var(--up)} .chip.pe{color:var(--down);border-color:var(--down)}
   .sub{color:var(--dim);font-size:13px;margin:2px 0}
   .btn{border:1px solid var(--hair);background:var(--surface);color:var(--ink);padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;border-radius:2px;text-decoration:none;display:inline-block}
@@ -193,7 +194,24 @@ const EXIT = {target: "Target hit", "target (watched)": "Target hit (watched)", 
   manual_exit: "Exited from the page"};
 const MARKET = {open: ["Market open", "ok"], preopen: ["Pre-open", "mid"], closed: ["Market closed", ""], weekend: ["Weekend", ""], holiday: ["Holiday", ""]};
 const OPEN_ROWS = new Set();
-let BUSY = false, LAST = null, EXITING = false;
+let BUSY = false, LAST = null, EXITING = false, TOGGLING = false;
+async function toggleDesk(){
+  const d = LAST || {}, j = d.open_job && d.open_job.status === "open" ? d.open_job : null, on = d.enabled !== false;
+  const tr = j ? `${(j.contract || {}).symbol} x${(j.position || {}).qty} @ ${(j.position || {}).avg_price}` : "";
+  const overdue = j && d.next_session && (d.now || "").slice(0, 10) > d.next_session;
+  if (on){
+    if (!confirm("Turn the BTST desk OFF?\n\nWhile OFF: no signal is read or taken"
+        + (j ? `, and the open ${j.mode === "live" ? "LIVE " : ""}trade (${tr}) is left exactly as it is - no exit, top-up, target change or AMO` : "")
+        + ".\nThe page, the Telegram reader and GIFT Nifty keep running; the Exit trade button still works."
+        + "\nIt stays OFF over restarts until you turn it ON here.")) return;
+  } else if (!confirm("Turn the BTST desk ON?\n\nSignals are read again in the window, and the open trade is managed."
+      + (overdue ? `\n\nThe open trade (${tr}) was due out on ${day(d.next_session)} - it is sold at market at once (in market hours).` : ""))) return;
+  TOGGLING = true; drawHead(d);
+  const r = await (await fetch(`/api/enabled?on=${on ? 0 : 1}`, {method: "POST"})).json().catch(e => ({ok: false, error: String(e)}));
+  TOGGLING = false;
+  if (!r.ok) alert("Not changed: " + r.error);
+  tick();
+}
 
 async function switchMode(to){
   const d = LAST || {}, j = d.open_job, parked = (d.parked || []).filter(x => x.mode === "paper")[0];
@@ -239,8 +257,10 @@ function drawHead(d){
   const mk = MARKET[d.market] || [d.market || "–", ""];
   const chip = (txt, st, title) => `<span class="chip ${st || ""}" title="${esc(title || "")}"><i></i>${esc(txt)}</span>`;
   const lp = d.log_problems_today || 0;
+  const off = d.enabled === false, offAt = ((d.enabled_info || {}).at || "");
   document.getElementById("chips").innerHTML =
-    `<span class="chip ${live ? "live" : "paper"}">${live ? "LIVE" : "PAPER"}</span>`
+    (off ? `<span class="chip off" title="turned OFF ${esc(offAt.slice(0, 16).replace("T", " "))} - nothing read or traded">DESK OFF</span>` : "")
+    + `<span class="chip ${live ? "live" : "paper"}">${live ? "LIVE" : "PAPER"}</span>`
     + chip(mk[0], mk[1])
     + (d.special_sessions || []).slice(0, 1).map(s => chip(`${s.name || "Special session"} ${day(s.date)} ${s.open}–${s.close}`, "mid",
         `GIFT Nifty for the target ${s.gift_target_at}, the open trade out at ${s.exit_at}, signals read ${s.scan_start}–${s.scan_end}`)).join("")
@@ -256,7 +276,9 @@ function drawHead(d){
     : (d.open_job ? "real orders with real money; the open paper trade is saved (parked) and resumes on PAPER" : "real orders with real money");
   const ej = d.open_job && d.open_job.status === "open" ? d.open_job : null;
   document.getElementById("ctl").innerHTML =
-    `<button class="btn danger" ${!ej || EXITING || BUSY ? "disabled" : ""} onclick="exitTrade()"
+    `<button class="btn ${off ? "on" : "danger"}" ${TOGGLING ? "disabled" : ""} onclick="toggleDesk()"
+       title="${off ? "turn the desk back ON: signals read, the open trade managed" : "pause the whole desk: no signal read or traded, the open trade left as it is"}">${TOGGLING ? "…" : off ? "▶ Turn desk ON" : "⏸ Turn desk OFF"}</button>`
+    + `<button class="btn danger" ${!ej || EXITING || BUSY ? "disabled" : ""} onclick="exitTrade()"
        title="${esc(ej ? `cancel the target, then sell ${(ej.contract || {}).symbol} x${(ej.position || {}).qty} at market` : "no trade open")}">${EXITING ? "Exiting…" : "Exit trade"}</button>`
     + `<button class="btn ${live ? "" : "danger"}" ${BUSY ? "disabled" : ""} title="${esc(tip)}"
        onclick="switchMode('${live ? "paper" : "live"}')">${BUSY ? "Switching…" : "Switch to " + (live ? "PAPER" : "LIVE")}</button>`;
@@ -1031,7 +1053,7 @@ def logs(book, query):
     return {"now": now_ist().isoformat(timespec="seconds"), "source": source, "counts": counts, "lines": rows}
 
 
-def make_handler(strategy, store, switch_mode, book=None, set_principal=None, exit_now=None):
+def make_handler(strategy, store, switch_mode, book=None, set_principal=None, exit_now=None, set_enabled=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -1091,6 +1113,12 @@ def make_handler(strategy, store, switch_mode, book=None, set_principal=None, ex
                     self._send(json.dumps(set_principal(amount), default=str))
                 elif u.path == "/api/exit" and exit_now is not None:
                     self._send(json.dumps(exit_now(), default=str))
+                elif u.path == "/api/enabled" and set_enabled is not None:
+                    on = (parse_qs(u.query).get("on") or [""])[0].lower()
+                    if on not in ("1", "0", "true", "false", "on", "off"):
+                        self._send(json.dumps({"ok": False, "error": "on=1 or on=0"}), code=400)
+                    else:
+                        self._send(json.dumps(set_enabled(on in ("1", "true", "on")), default=str))
                 else:
                     self._send("{}", code=404)
             except (BrokenPipeError, ConnectionResetError):
@@ -1117,8 +1145,10 @@ class _Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(strategy, store, switch_mode, port=9000, host="0.0.0.0", book=None, set_principal=None, exit_now=None):
-    httpd = _Server((host, int(port)), make_handler(strategy, store, switch_mode, book, set_principal, exit_now))
+def serve(strategy, store, switch_mode, port=9000, host="0.0.0.0", book=None, set_principal=None, exit_now=None,
+          set_enabled=None):
+    httpd = _Server((host, int(port)), make_handler(strategy, store, switch_mode, book, set_principal, exit_now,
+                                                    set_enabled))
     httpd.book = book
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, name="btst-web", daemon=True).start()
