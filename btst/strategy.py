@@ -16,9 +16,9 @@ Day D+1 (the next trading day), tracked live from the open (owner, 26 Oct
 2026), against the first buy price; at most 100% of the first amount added:
     down less than 30%: the target stays
     first down 30% (topup_first_loss_pct; owner, 20 Nov 2026 - was 25%): add
-        50%; the target is not cut (target_cut_pct 0; was 25%) - from where
-        it is, 1 point lower per point (trail_step_points) below that buy,
-        never under the new average + 10%
+        50%; the target cut 25% (target_cut_pct - owner, 7 Dec 2026; 0 from
+        20 Nov, 25% before) - then from there 1 point lower per point
+        (trail_step_points) below that buy, never under the new average + 10%
     then down 50%: add the other 50%; target = the new average + 10%
     already down 50% when first seen (a gap down): add 100%; target =
         the new average + 10%
@@ -29,8 +29,8 @@ x = Rs 15,000, so the most lots within Rs 16,500.
 Opening at -30% or better (in profit, or down 30% at most - owner, 6 Nov
 2026; -25% until 20 Nov): the other 50% goes in at the open as a resting LIMIT BUY at
 limit_topup_loss_pct (53%) below the first buy (100 -> 47, the most lots within
-Rs 16,500 there) instead of the -50% buy; the -30% buy is as above (no cut,
-1 point lower per point). Filled: the target is not reset - it keeps
+Rs 16,500 there) instead of the -50% buy; the -30% buy is as above (the
+target cut 25%, then 1 point lower per point). Filled: the target is not reset - it keeps
 trailing 1 point per point, its floor now the new average + 10%. Cancelled at
 any exit and when the target fills - a cancel not confirmed is tried again
 every limit_cancel_retry_sec (10) until the order is final. Refused by the
@@ -121,7 +121,7 @@ GIFT_MOVES = ("raise", "lower")            # a morning GIFT decision that change
 
 # What the page shows of the rules - with the values the code falls back to.
 RULE_DEFAULTS = {"exit_at": "15:30", "exit_for_new_signal": True, "topup_first_loss_pct": 30.0, "topup_first_pct": 50.0,
-                 "topup_second_loss_pct": 50.0, "target_cut_pct": 0.0, "floor_target_pct": 10.0,
+                 "topup_second_loss_pct": 50.0, "target_cut_pct": 25.0, "floor_target_pct": 10.0,
                  "trail_step_points": 1.0, "amo_at": "17:00", "market_open": "09:15", "market_close": "15:45",
                  "session_refresh_at": "09:14", "trade_amount": 0, "amount_tolerance_pct": 5.0,
                  "principal": 0, "trade_pct": 10.0, "topup_tolerance_pct": 10.0, "limit_topup_loss_pct": 0.0,
@@ -762,9 +762,9 @@ class BtstStrategy:
           already -50% or worse, nothing added yet -> add 100%; target =
               the new average + 10%
           first reaches -30% (topup_first_loss_pct)  -> add 50%; the target
-              not cut (target_cut_pct 0 - owner, 20 Nov 2026; was 25% at
-              -25%), 1 point lower per point below that buy, never under
-              the new average + 10% (there trailing stops)
+              cut 25% (target_cut_pct - owner, 7 Dec 2026; 0 from 20 Nov,
+              25% before), then 1 point lower per point below that buy,
+              never under the new average + 10% (there trailing stops)
           after that, reaches -50%                  -> add the other 50%;
               target = the new average + 10% (trailing ends)
         The option's expiry day (owner, 26 Nov 2026): one level instead,
@@ -842,9 +842,10 @@ class BtstStrategy:
         return float(self.c("topup_first_loss_pct", 30.0)), float(self.c("topup_second_loss_pct", 50.0))
 
     def _cut_pct(self):
-        """The cut of the target at the first top-up: target_cut_pct (0 - owner,
-        20 Nov 2026: trailing only, from the target as it is; was 25%)."""
-        return float(self.c("target_cut_pct", 0.0) or 0.0)
+        """The cut of the target at the first top-up: target_cut_pct (25% -
+        owner, 7 Dec 2026: cut, then trailing from the cut target; 0 from
+        20 Nov 2026, 25% before). Never under the new average + 10%."""
+        return float(self.c("target_cut_pct", 25.0) or 0.0)
 
     def _target_pct(self, job):
         """The target over the average after a top-up: floor_target_pct (10%),

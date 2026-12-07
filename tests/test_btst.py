@@ -177,7 +177,8 @@ def at(y, mo, d, h, mi, s=0):
 
 
 # Sections 1-25 were written for the first top-up at -25% with the target cut 25%; they keep
-# those as settings (both still are). Section 26 checks the shipped rule: -30%, no cut.
+# those as settings (both still are). Section 26 checks -30% with no cut (20 Nov - 7 Dec 2026, still
+# a setting); section 31 the shipped rule: -30%, the target cut 25%, then trailing (owner, 7 Dec 2026).
 OLD_TOPUP = {"topup_first_loss_pct": 25.0, "target_cut_pct": 25.0}
 # The expiry hedge (owner, 26 Nov 2026) has its own section (29); the desks before it run without it.
 NO_HEDGE = {"hedge_enabled": False}
@@ -3303,21 +3304,21 @@ check("live, GIFT +25: the AMO waiting for the open is modified down to 180.60 -
 check("the page has the new settings", all(k in web.state(s25, st25)["rules"]
                                          for k in ("gift_target_small_points", "gift_target_small_mult")))
 
-section("26. The first top-up at -30%, the target not cut - only trailing 1 point per point (owner, 20 Nov 2026)")
+section("26. The first top-up at -30%, the target not cut - only trailing 1 point per point (owner, 20 Nov - "
+        "7 Dec 2026; still a setting)")
 import json as _json                                              # noqa: E402
 from btst import strategy as _strat                               # noqa: E402
 
 _shipped = _json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                         "config", "btst.json")))
-NEW = {k: _shipped[k] for k in ("topup_first_loss_pct", "target_cut_pct")}
-check("config/btst.json and the code's defaults: -30%, no cut",
-      NEW == {"topup_first_loss_pct": 30.0, "target_cut_pct": 0.0}
-      and _strat.RULE_DEFAULTS["topup_first_loss_pct"] == 30.0 and _strat.RULE_DEFAULTS["target_cut_pct"] == 0.0,
-      str(NEW))
+NEW = {"topup_first_loss_pct": 30.0, "target_cut_pct": 0.0}     # the shipped rule from 20 Nov to 7 Dec 2026
+check("config/btst.json and the code's defaults: -30% (the cut: section 31)",
+      _shipped["topup_first_loss_pct"] == 30.0 and _strat.RULE_DEFAULTS["topup_first_loss_pct"] == 30.0,
+      str(_shipped["topup_first_loss_pct"]))
 
 
 def new_day(n, open_px, cfg=None):
-    """4 lots (260) @ 100 on Thu 22 Oct, signal 105, target 210; the shipped -30% / no cut."""
+    """4 lots (260) @ 100 on Thu 22 Oct, signal 105, target 210; -30% / no cut (or `cfg`)."""
     at(2026, 10, 22, 15, 18)
     PRICE["ltp"] = 100.0
     s_, st_, b_, lg_, sent_ = desk(cfg={**LIM, **NEW, **(cfg or {})})
@@ -4268,6 +4269,83 @@ PRICE["ltp"] = 120.0
 x31 = modes.exit_trade(s31, log=lambda *_: None)
 check("OFF: the page's Exit trade still sells (an explicit ask)", x31["ok"] and x31["exit_price"] == 120.0
       and st31.get_job(x31.get("job_id") or st31.recent_jobs(1)[0]["job_id"])["status"] == "closed", str(x31))
+
+section("31. The first top-up at -30%: the target cut 25%, then 1 point lower per point, never under the new "
+        "average + 10% (owner, 7 Dec 2026)")
+SHIP31 = {k: _shipped[k] for k in ("topup_first_loss_pct", "target_cut_pct", "floor_target_pct", "trail_step_points")}
+check("config/btst.json and the code's defaults: -30%, the target cut 25%, floor the average + 10%, 1 point a step",
+      SHIP31 == {"topup_first_loss_pct": 30.0, "target_cut_pct": 25.0, "floor_target_pct": 10.0,
+                 "trail_step_points": 1.0}
+      and _strat.RULE_DEFAULTS["target_cut_pct"] == 25.0 and _strat.RULE_DEFAULTS["topup_first_loss_pct"] == 30.0,
+      str(SHIP31))
+s31, st31, b31, lg31, sent31 = new_day(95, 72.0, cfg=SHIP31)
+j31 = st31.open_job()
+check("opened at 72 (-28%): the LIMIT BUY at 47.00 (-53%), the target 210; the open's message says the cut",
+      (j31.get("limit_topup") or {}).get("price") == 47.0 and not j31.get("topups") and j31["target_price"] == 210.0
+      and any("at -30%" in x and "cut the target 25%, then 1 point lower per point" in x for x in sent31),
+      str([x for x in sent31 if "session open" in x])[:300])
+px26(9, 40, 70.05, s31)
+check("70.05 (-29.95%): nothing yet - 210", not st31.open_job().get("topups") and st31.open_job()["target_price"] == 210.0)
+px26(10, 0, 70.0, s31)
+j31 = st31.open_job()
+fl31 = tick_round((26000 + 195 * 70.0) / 455 * 1.1, 0.05, up=True)
+check(f"70 (-30%): +50% (195 @ 70) and the target 210 -> 157.50 (25% cut) at once; trailing from 70, floor {fl31:.2f}",
+      j31["topped_pct"] == 50 and j31["position"]["qty"] == 455 and j31["target_price"] == 157.5
+      and j31["topups"][0]["target_before"] == 210.0 and j31["topups"][0]["target_after"] == 157.5
+      and j31["trail"]["active"] and j31["trail"]["ref"] == 70.0 and j31["trail"]["initial"] == 157.5
+      and j31["trail"]["floor"] == fl31, str({k: j31.get(k) for k in ("target_price", "trail")})[:300])
+check("...the resting sell is for all 455 at 157.50",
+      (j31.get("target_order") or {}).get("price") == 157.5 and j31["target_history"][-1]["price"] == 157.5
+      and j31["target_history"][-1]["qty"] == 455, str(j31.get("target_history", [])[-1:])[:300])
+check("...said: cut 25%, then 1 point lower per point, never under the floor",
+      any("topped up 50%" in x and "target 157.50 (cut 25%; then 1 point lower per point below 70.00, never under "
+          f"{fl31:.2f})" in x for x in sent31), str([x for x in sent31 if "topped up" in x])[:300])
+px26(10, 10, 69.5, s31)
+check("69.50 (half a point under the top-up buy): still 157.50", st31.open_job()["target_price"] == 157.5)
+px26(10, 20, 65.0, s31)
+check("65 (5 points under): 152.50", st31.open_job()["target_price"] == 152.5)
+px26(10, 30, 68.0, s31)
+check("...back to 68: stays 152.50 - it only comes down", st31.open_job()["target_price"] == 152.5)
+px26(10, 40, 60.0, s31)
+check("60: 147.50", st31.open_job()["target_price"] == 147.5)
+px26(11, 0, 47.0, s31)
+px26(11, 1, 47.0, s31)
+j31 = st31.open_job()
+check("47 (-53%): the limit buy fills - not reset; trails on: 157.50 - 23 = 134.50, the floor now lower",
+      [u["step"] for u in j31["topups"]] == ["first", "limit"] and j31["target_price"] == 134.5
+      and j31["trail"]["active"] and j31["trail"]["floor"] < fl31,
+      str({k: j31.get(k) for k in ("target_price", "trail")})[:300])
+
+s_, st_, b_, lg_, sent_ = new_day(96, 72.0, cfg={**SHIP31, "target_cut_pct": 60.0})
+px26(10, 0, 70.0, s_)
+j_ = st_.open_job()
+check(f"a cut that would go under the floor (210 - 60% = 84): the target is the floor {fl31:.2f}, no trailing",
+      j_["target_price"] == fl31 and not j_.get("trail"), str({k: j_.get(k) for k in ("target_price", "trail")})[:200])
+
+s_, st_, b_, lg_, sent_ = new_day(97, 60.0, cfg=SHIP31)
+j_ = st_.open_job()
+check("opened at 60 (-40%, past -30%): 50% at the open, the target 210 -> 157.50, trailing from 60",
+      [u["step"] for u in j_.get("topups") or []] == ["first"] and j_["target_price"] == 157.5
+      and j_["trail"]["ref"] == 60.0 and j_["trail"]["initial"] == 157.5, str(j_.get("topups"))[:200])
+px26(10, 0, 50.0, s_)
+j_ = st_.open_job()
+check("...then 50 (-50%): the other 50% - the target the new average + 10%, trailing ends",
+      j_["topped_pct"] == 100 and not j_["trail"]["active"]
+      and j_["target_price"] == tick_round(j_["position"]["avg_price"] * 1.1, 0.05, up=True), str(j_["target_price"]))
+
+at(2026, 10, 26, 15, 18)
+PRICE["ltp"] = 100.0
+s_, st_, b_, lg_, sent_ = desk(cfg={**XP, **SHIP31})
+s_.on_message(msg(98, SAMPLE, 15, 18, day=26))
+s_.step()
+at(2026, 10, 27, 9, 15, 5)
+PRICE["ltp"] = 95.0
+s_.step()
+xp_px(10, 0, 70.0, s_)
+j_ = st_.open_job()
+check("the option's expiry day: no cut - -30% does nothing, the target stays 210 (its one level is -87%)",
+      not j_.get("topups") and j_["target_price"] == 210.0)
+check("the page shows the 25% cut", web.state(s31, st31)["rules"]["target_cut_pct"] == 25.0)
 
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

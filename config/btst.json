@@ -54,7 +54,7 @@
   "hedge_amount_extra_pct": 2.5,
   "hedge_target_mult": 20.0,
   "hedge_target_retry_sec": 300,
-  "target_cut_pct": 0.0,
+  "target_cut_pct": 25.0,
   "floor_target_pct": 10.0,
   "missed_after_sec": 15,
   "trail_step_points": 1.0,
