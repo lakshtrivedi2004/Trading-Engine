@@ -293,6 +293,16 @@ def main():
             f"gzipped into MongoDB btst_gift when it ends), the figures saved every "
             f"{cfg.get('gift_save_sec', 60)} s", area="gift")
 
+    if cfg.get("zero_hero", True):          # the expiry-day zero-hero scanner, alerts only (btst/zerohero.py)
+        from btst import zerohero
+        strategy.zero_hero = zerohero.ZeroHeroDesk(api, master, cfg=strategy.c, log=BOOK.log,
+                                                   notify=notifier.send if notifier else None)
+        zerohero.start(strategy.zero_hero, stop)
+        log(f"Zero Hero scanner on: {', '.join(cfg.get('zero_hero_indices') or ['NIFTY', 'SENSEX'])} on its expiry "
+            f"day 09:15-15:30, a look every {cfg.get('zero_hero_interval_sec', 20)} s on the desk's Angel login "
+            f"(REST, no second login or websocket); alerts only, no orders - page /zerohero; Telegram "
+            f"{'on' if cfg.get('zero_hero_telegram') and notifier else 'off'}", area="zerohero")
+
     def start_reader():
         log(f"starting the Telegram reader on the signal channel (last {cfg.get('read_last_messages', 50)} "
             f"messages, poll {cfg.get('channel_poll_sec', 5)} s)", area="channel")

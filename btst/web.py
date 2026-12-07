@@ -18,6 +18,9 @@
                        invests trade_pct (10%) of it; an open trade keeps its size
     POST /api/exit     sell the open trade at market now (btst/modes.py): its target
                        cancelled first; market hours only
+    GET  /zerohero     the Zero Hero page (btst/zerohero.py): the expiry-day scanner's
+                       scores, triggers, strikes and alerts - it never places an order
+    GET  /api/zerohero the same as JSON
 """
 import json
 import sys
@@ -111,6 +114,7 @@ PAGE = r"""<!DOCTYPE html>
   .chartbox .legend{font-size:11px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap;margin-bottom:4px}
   .chartbox .readout{font-size:12px;min-height:18px;color:var(--ink)}
   .chartbox text{font:10px -apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--dim)}
+  .zdot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--up);vertical-align:middle;margin-left:4px}
   .gift{margin:8px 0 0;padding:7px 10px;background:var(--surface);border:1px solid var(--hair);font-size:13px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
   .gift .k{color:var(--dim)} .gift .big{font-size:18px;font-weight:600} .gift .n{color:var(--dim);font-size:12px}
   @media (max-width:640px){.hero{text-align:left}.hero .pnl{font-size:24px}.kpis{grid-template-columns:repeat(2,1fr)}}
@@ -132,7 +136,7 @@ PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div class="head">
     <h1>BTST Desk</h1>
-    <div class="right"><button class="btn" onclick="goHome()" title="close History, back to the top">🏠 Home</button><span id="ctl"></span><button class="btn" id="histbtn" onclick="toggleHistory()" title="any day's trades and how they went">History</button><a class="btn" id="logbtn" href="/logs" target="_blank" rel="noopener">View logs</a>
+    <div class="right"><button class="btn" onclick="goHome()" title="close History, back to the top">🏠 Home</button><span id="ctl"></span><button class="btn" id="histbtn" onclick="toggleHistory()" title="any day's trades and how they went">History</button><a class="btn" id="zhbtn" href="/zerohero" target="_blank" rel="noopener" title="the expiry-day zero-hero scanner - alerts only, no orders">⚡ Zero Hero</a><a class="btn" id="logbtn" href="/logs" target="_blank" rel="noopener">View logs</a>
       <button class="btn" id="themeBtn" onclick="toggleTheme()" title="Dark / light">🌙</button></div>
   </div>
   <button class="btn fab" id="fab" onclick="goHome()" title="close History, back to the top" hidden>🏠 Home</button>
@@ -269,6 +273,12 @@ function drawHead(d){
     + chip("Websocket " + (p.websocket ? "connected" : (p.symbol ? "off" : "idle")), p.websocket ? "ok" : (p.symbol && d.market === "open" ? "bad" : ""), p.symbol || "runs while a trade is open in market hours")
     + (lp ? chip(lp + " warning/error" + (lp > 1 ? "s" : "") + " today", "mid") : "")
     + ((d.capital || []).filter(c => c.mode === d.mode).map(c => `<span class="chip" title="${esc(c.mode)} capital: the principal ${rsp(c.principal)} plus every closed trade's net">Capital <b class="${cls(c.net)}">${rsp(c.capital)}</b> ${pc(c.pct)}</span>`)[0] || "");
+  const z = d.zerohero, zb = document.getElementById("zhbtn");
+  if (z && zb){
+    const sc = Object.entries(z.scores || {}).map(([i, s]) => `${i} CE ${s.CE} / PE ${s.PE}`).join(" · ");
+    zb.innerHTML = "⚡ Zero Hero" + (z.heroes ? ` <b class="up">· ${z.heroes} HERO</b>` : (z.phase === "scanning" ? `<span class="zdot"></span>` : ""));
+    zb.title = `Zero Hero: ${z.note || z.phase}` + (sc ? ` · score ${sc} (of 8)` : "") + " - alerts only, no orders";
+  }
   const now = d.now || "";
   document.getElementById("sub").innerHTML = `${day(now)}, ${esc(now.slice(11, 19))} IST · signals read ${esc(d.window)} IST · ${esc(d.note)}`;
   const liveTrade = d.open_job && d.open_job.mode === "live";
@@ -1014,6 +1024,210 @@ load();
 """
 
 
+ZH_PAGE = r"""<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Zero Hero</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{--ink:#202122;--dim:#54595d;--rule:#a2a9b1;--hair:#c8ccd1;--bg:#fff;--panel:#f8f9fa;--surface:#fff;--track:#eaecf0;
+        --link:#3366cc;--up:#14866d;--down:#d33;--warn:#b07d00;--upbg:#e8f5f0;--downbg:#fdecec;--warnbg:#fff6dd}
+  @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--ink:#e8e6e3;--dim:#9aa0a6;--rule:#3a3f44;--hair:#33383d;--bg:#14181c;--panel:#1b2025;--surface:#20262b;--track:#2a2f35;--link:#8ab4f8;--up:#3ecf9c;--down:#ff6b6b;--warn:#f0c24a;--upbg:#14302a;--downbg:#2a1616;--warnbg:#2c2614}}
+  :root[data-theme="dark"]{--ink:#e8e6e3;--dim:#9aa0a6;--rule:#3a3f44;--hair:#33383d;--bg:#14181c;--panel:#1b2025;--surface:#20262b;--track:#2a2f35;--link:#8ab4f8;--up:#3ecf9c;--down:#ff6b6b;--warn:#f0c24a;--upbg:#14302a;--downbg:#2a1616;--warnbg:#2c2614}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;font-variant-numeric:tabular-nums}
+  .wrap{max-width:1100px;margin:0 auto;padding:22px 16px 60px}
+  h1{font-family:Georgia,"Times New Roman",serif;font-weight:400;font-size:28px;margin:0}
+  h2{font-family:Georgia,"Times New Roman",serif;font-weight:400;font-size:20px;margin:28px 0 10px;padding-bottom:4px;border-bottom:1px solid var(--rule)}
+  h3{margin:0;font-size:15px;font-weight:600}
+  .head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--rule);padding-bottom:8px}
+  .head .right{display:flex;gap:8px;align-items:center}
+  .btn{border:1px solid var(--hair);background:var(--surface);color:var(--ink);padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;border-radius:2px;text-decoration:none;display:inline-block}
+  .btn:hover{background:var(--panel)}
+  .sub{color:var(--dim);font-size:13px;margin:6px 0}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 2px;align-items:center}
+  .chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--hair);background:var(--surface);padding:1px 9px;font-size:12px;border-radius:12px;white-space:nowrap}
+  .chip i{width:7px;height:7px;border-radius:50%;background:var(--dim);display:inline-block}
+  .chip.ok i{background:var(--up)} .chip.bad i{background:var(--down)} .chip.mid i{background:var(--warn)}
+  .note{margin:10px 0 0;padding:8px 11px;background:var(--panel);border-left:3px solid var(--link);font-size:14px}
+  .note.bad{border-left-color:var(--down);background:var(--downbg)}
+  .grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+  .box{border:1px solid var(--hair);background:var(--surface);padding:9px 11px;min-width:0}
+  .k{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
+  .v{font-size:18px;margin-top:2px;overflow-wrap:anywhere}
+  .n{font-size:12px;color:var(--dim)}
+  .sides{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));margin-top:12px}
+  .side{border:1px solid var(--hair);background:var(--panel);padding:12px 14px;min-width:0}
+  .side.lit{border-color:var(--warn)} .side.hero{border-color:var(--up);box-shadow:0 0 0 1px var(--up) inset}
+  .sidehead{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .score{font-size:30px;font-weight:600;line-height:1.1}
+  .score small{font-size:14px;color:var(--dim);font-weight:400}
+  .lvl{font-size:12px;font-weight:600;padding:1px 8px;border-radius:9px;border:1px solid var(--hair);color:var(--dim);background:var(--surface)}
+  .lvl.watch{color:var(--warn);border-color:var(--warn);background:var(--warnbg)} .lvl.hero{color:var(--up);border-color:var(--up);background:var(--upbg)}
+  .meter{position:relative;height:10px;background:var(--track);border:1px solid var(--hair);margin:10px 0 20px}
+  .meter>b{position:absolute;top:0;bottom:0;left:0;background:var(--dim)}
+  .meter>b.watch{background:var(--warn)} .meter>b.hero{background:var(--up)}
+  .meter .mk{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink)}
+  .meter .ml{position:absolute;top:12px;font-size:10px;color:var(--dim);transform:translateX(-50%);white-space:nowrap}
+  .trig{list-style:none;margin:0;padding:0;font-size:13px}
+  .trig li{display:flex;gap:8px;align-items:baseline;padding:2px 0;color:var(--dim)}
+  .trig li i{flex:none;width:9px;height:9px;border-radius:50%;border:1px solid var(--dim);display:inline-block;transform:translateY(1px)}
+  .trig li.on{color:var(--ink);font-weight:600} .trig li.on i{background:var(--up);border-color:var(--up)}
+  .trig .pts{margin-left:auto;font-size:11px;color:var(--dim);font-weight:400}
+  .tbl{overflow-x:auto;margin-top:8px}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{border:1px solid var(--hair);padding:5px 8px;text-align:right;white-space:nowrap}
+  th{background:var(--surface);text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--dim);font-weight:600}
+  td:first-child,th:first-child{text-align:left} td.l{text-align:left}
+  .up{color:var(--up)} .down{color:var(--down)} .warn{color:var(--warn)} .dim{color:var(--dim)}
+  .pos{margin-top:12px;border:1px solid var(--up);background:var(--upbg);padding:9px 12px;font-size:14px}
+  .alerts{border-top:1px solid var(--hair)}
+  .al{display:grid;grid-template-columns:62px 96px 1fr;gap:8px;padding:6px 4px;border-bottom:1px solid var(--hair);font-size:13px}
+  .al .t{color:var(--dim)} .al .x{overflow-wrap:anywhere}
+  .tag{display:inline-block;font-size:11px;padding:0 7px;border-radius:9px;border:1px solid var(--hair);color:var(--dim);white-space:nowrap;font-weight:600}
+  .tag.hero{color:var(--up);border-color:var(--up);background:var(--upbg)} .tag.watch{color:var(--warn);border-color:var(--warn);background:var(--warnbg)}
+  .tag.exit{color:var(--down);border-color:var(--down);background:var(--downbg)}
+  .empty{color:var(--dim);font-style:italic;padding:6px 0}
+  details{margin-top:24px;border:1px solid var(--hair);background:var(--panel);padding:8px 12px}
+  details summary{cursor:pointer;font-weight:600}
+  details li{margin:3px 0}
+  @media (max-width:640px){.al{grid-template-columns:52px 1fr}.al .x{grid-column:1 / -1}.score{font-size:26px}
+    .side{padding:10px}th,td{padding:4px 5px}th{letter-spacing:0}}
+</style>
+<script>
+(function(){
+  var KEY = "btst-theme";
+  function dark(){ var t = document.documentElement.getAttribute("data-theme");
+    return t === "dark" || (t !== "light" && matchMedia("(prefers-color-scheme: dark)").matches); }
+  var saved = null; try{ saved = localStorage.getItem(KEY); }catch(e){}
+  if (saved === "dark" || saved === "light") document.documentElement.setAttribute("data-theme", saved);
+  window.toggleTheme = function(){ var next = dark() ? "light" : "dark";
+    try{ localStorage.setItem(KEY, next); }catch(e){}
+    document.documentElement.setAttribute("data-theme", next); paintTheme(); };
+  window.paintTheme = function(){ var b = document.getElementById("themeBtn"); if (b) b.textContent = dark() ? "☀️" : "🌙"; };
+  window.addEventListener("DOMContentLoaded", paintTheme);
+})();
+</script>
+<div class="wrap">
+  <div class="head">
+    <h1>⚡ Zero Hero</h1>
+    <div class="right"><a class="btn" href="/" title="back to the BTST Desk">🏠 Desk</a>
+      <button class="btn" id="themeBtn" onclick="toggleTheme()" title="Dark / light">🌙</button></div>
+  </div>
+  <p class="sub">On expiry day it watches the option chain of the index that expires (NIFTY or SENSEX) and calls out a
+  cheap far-out option that can run many times over. <b>Alerts only - it never buys or sells.</b></p>
+  <div class="chips" id="chips"><span class="chip">loading…</span></div>
+  <div id="note"></div>
+  <div id="runs"></div>
+  <h2>Next expiries</h2>
+  <div class="tbl" id="next"></div>
+  <details>
+    <summary>How to read it</summary>
+    <ul>
+      <li>Every look scores both sides out of <b>8</b>: <b>CE</b> (calls) for a sharp move up, <b>PE</b> (puts) for a sharp move down.</li>
+      <li><b>T1 Move beats the straddle</b> (2): the index has moved 1.5× what the ATM straddle priced since 09:20 / 12:00 (or 2× in the last 30 min).</li>
+      <li><b>T2 OI wall broken</b> (1): the index went past the strike with the most open interest and stayed there.</li>
+      <li><b>T3 Writers covering</b> (1): that wall's open interest fell 7% from its high - option sellers running.</li>
+      <li><b>T4 Cheap strike igniting</b> (2): a cheap OTM option doubled off its 20-minute low on a volume burst.</li>
+      <li><b>T5 Buyers on the book</b> (1): 1.5× more quantity bid than offered on the suggested strike.</li>
+      <li><b>T6 Volatility expanding</b> (1): the straddle is pricing more movement than at the anchor, or the index moves more than priced.</li>
+      <li><b class="warn">WATCH</b> at 4+ with T1 or T2. <b class="up">HERO ALERT</b> at 5+ only with T1 and T6 and (T2 or T4), between <span id="hwin">10:30 and 14:55</span>.</li>
+      <li>After a HERO ALERT it follows the first suggested strike on paper: <i>book half</i> at 3×, <i>trail exit</i> when it falls to half its peak (after 2×), <i>time stop</i> at 15:10, <i>move failing</i> when the index is back inside the wall.</li>
+      <li>Suggested strikes: the one nearest the target premium (₹2.5 NIFTY, ₹4 SENSEX), the first past the OI wall, and the one igniting. <i>ITM chance</i> is the model's chance it ends in the money.</li>
+      <li>From 7 Dec 2026 expiring index options stop at 15:30 and settle on the 15:00-15:30 average, so nothing new is alerted after 14:55.</li>
+    </ul>
+  </details>
+</div>
+<script>
+const esc = s => String(s ?? "").replace(/[<>&"]/g, c => ({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));
+const num = x => x != null && x !== "" && !isNaN(x);
+const n0 = x => !num(x) ? "–" : Number(x).toLocaleString("en-IN", {maximumFractionDigits: 0});
+const n2 = x => !num(x) ? "–" : Number(x).toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const sg = x => !num(x) ? "–" : (x > 0 ? "+" : "") + Number(x).toFixed(2);
+const MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const DOW = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const day = s => { if (!s) return "–"; const d = new Date(s.slice(0, 10) + "T12:00:00Z"); return `${DOW[d.getUTCDay()]} ${d.getUTCDate()} ${MON[d.getUTCMonth()]}`; };
+const PHASE = {scanning: ["Scanning", "ok"], waiting: ["Waiting", "mid"], no_expiry: ["No expiry today", ""],
+  done: ["Done for the day", ""], off: ["Off", "bad"], error: ["Error", "bad"], starting: ["Starting", "mid"]};
+const TRIG = [["T1", "Move beats the straddle", 2], ["T2", "OI wall broken", 1], ["T3", "Writers covering", 1],
+  ["T4", "Cheap strike igniting", 2], ["T5", "Buyers on the book", 1], ["T6", "Volatility expanding", 1]];
+const chip = (txt, st, title) => `<span class="chip ${st || ""}" title="${esc(title || "")}"><i></i>${esc(txt)}</span>`;
+
+function sideCard(side, s, R){
+  const sc = s.score || 0, lvl = sc >= R.hero ? "hero" : (sc >= R.watch ? "watch" : "");
+  const pct = x => (100 * x / R.max_score).toFixed(1) + "%";
+  const wall = s.broken ? `Broken OI wall <b>${n0(s.broken[0])}</b> at ${esc(String(s.broken[1]).slice(0, 5))}` : (num(s.wall) ? `OI wall at <b>${n0(s.wall)}</b>` : "No OI wall in range");
+  const cands = (s.cands || []).map(c => `<tr><td><b>${n0(c.strike)} ${side}</b></td><td>₹${n2(c.ltp)}</td><td>₹${n2(c.low20)}</td>
+    <td>${Number(c.dist_straddles).toFixed(1)}×</td><td>${(100 * c.p_itm).toFixed(0)}%</td><td>₹${n0(c.lot_cost)}</td></tr>`).join("");
+  return `<div class="side ${lvl === "hero" ? "hero" : (lvl ? "lit" : "")}">
+    <div class="sidehead"><h3>${side === "CE" ? "CALLS (CE) · a move up" : "PUTS (PE) · a move down"}</h3>
+      <span class="lvl ${lvl}">${lvl === "hero" ? "HERO level" : (lvl === "watch" ? "WATCH level" : "quiet")}</span></div>
+    <div class="score">${sc}<small> / ${R.max_score}</small></div>
+    <div class="meter"><b class="${lvl}" style="width:${pct(Math.min(sc, R.max_score))}"></b>
+      <span class="mk" style="left:${pct(R.watch)}"></span><span class="ml" style="left:${pct(R.watch)}">watch ${R.watch}</span>
+      <span class="mk" style="left:${pct(R.hero)}"></span><span class="ml" style="left:${pct(R.hero)}">hero ${R.hero}</span></div>
+    <ul class="trig">${TRIG.map(([k, name, p]) => `<li class="${(s.trig || {})[k] ? "on" : ""}"><i></i>${k} ${name}<span class="pts">${p} pt${p > 1 ? "s" : ""}</span></li>`).join("")}</ul>
+    <p class="sub">${wall} · move vs straddle this way ${sg(s.r_side)}</p>
+    <div class="k" style="margin-top:6px">Suggested strikes</div>
+    ${cands ? `<div class="tbl"><table><tr><th>Strike</th><th>LTP</th><th title="its lowest price in the last 20 minutes">20m low</th><th title="how far from the index, in ATM straddles">Away</th><th title="the model's chance it ends in the money">ITM</th><th>1 lot</th></tr>${cands}</table></div>`
+            : `<p class="empty">No OTM strike priced yet.</p>`}
+  </div>`;
+}
+
+function runCard(r, R){
+  const nw = r.now, a = r.anchors || {};
+  const anc = Object.keys(a).map(k => `${k.slice(0, 5)} ${n0(a[k].spot)}`).join(" · ");
+  let h = `<h2>${esc(r.index)} · expiry ${esc(day(r.date))}</h2>`;
+  h += `<div class="grid">
+    <div class="box"><div class="k">${esc(r.index)} now</div><div class="v">${nw ? n2(nw.spot) : "–"}</div><div class="n">${nw ? "at " + esc(nw.t) : "no look yet"}</div></div>
+    <div class="box"><div class="k">ATM straddle</div><div class="v">${nw ? "₹" + n2(nw.straddle) : "–"}</div><div class="n">the move the market prices to the close</div></div>
+    <div class="box"><div class="k">Move vs straddle</div><div class="v">${nw ? sg(nw.r_anchor) : "–"}</div><div class="n">last 30 min ${nw ? sg(nw.r30) : "–"} · anchors ${esc(anc || "09:20, 12:00")}</div></div>
+    <div class="box"><div class="k">Volatility</div><div class="v">${nw ? "IV ×" + Number(nw.iv_ratio).toFixed(2) : "–"}</div><div class="n">realised ×${nw ? Number(nw.rv_ratio).toFixed(2) : "–"} of priced (30 min)</div></div>
+    <div class="box"><div class="k">Looks</div><div class="v">${n0(r.looks)}</div><div class="n">${r.last_at ? "last " + esc(r.last_at.slice(11, 19)) : "none yet"}${r.replayed ? ` · ${n0(r.replayed)} played back after a restart` : ""}</div></div>
+    <div class="box"><div class="k">Strikes watched</div><div class="v">${r.strikes ? n0(r.strikes[0]) + "–" + n0(r.strikes[1]) : "–"}</div><div class="n">${n0(r.legs)} options · lot ${n0(r.lot)}</div></div>
+  </div>`;
+  if (r.errors) h += `<div class="note bad">${n0(r.errors)} look(s) failed - last: ${esc(r.last_error)}</div>`;
+  if (r.sides) h += `<div class="sides">${sideCard("CE", r.sides.CE, R)}${sideCard("PE", r.sides.PE, R)}</div>`;
+  else h += `<p class="empty">The scores appear after the first look at 09:15.</p>`;
+  const p = r.position;
+  if (p){
+    const st = p.done ? "closed" : (p.half ? "half booked, the rest running" : "running");
+    h += `<div class="pos"><b>Followed on paper after the HERO ALERT:</b> ${n0(p.strike)} ${esc(p.side)} · alert price ₹${n2(p.entry)} · peak ₹${n2(p.peak)} (${num(p.entry) && p.entry > 0 ? (p.peak / p.entry).toFixed(1) + "×" : "–"}) · ${st}${p.time_stop ? " · time stop said" : ""}</div>`;
+  }
+  const al = r.alerts || [];
+  h += `<h2>Alerts</h2>` + (!al.length ? `<p class="empty">No alert yet${r.looks ? " - a WATCH needs a score of " + R.watch + "+ with T1 or T2" : ""}.</p>` :
+    `<div class="alerts">${al.map(x => {
+      const c = x.level === "HERO ALERT" ? "hero" : (x.level === "WATCH" ? "watch" : (x.level === "EXIT" ? "exit" : ""));
+      return `<div class="al"><span class="t">${esc((x.at || "").slice(11, 16))}</span><span><span class="tag ${c}">${esc(x.level)}</span></span><span class="x">${esc(x.text)}</span></div>`;
+    }).join("")}</div>`);
+  return h;
+}
+
+async function load(){
+  let d;
+  try{ d = await (await fetch("/api/zerohero")).json(); }
+  catch(e){ document.getElementById("chips").innerHTML = chip("disconnected", "bad"); return; }
+  const R = d.rules || {watch: 4, hero: 5, max_score: 8, hero_after: "10:30", hero_until: "14:55"};
+  const ph = PHASE[d.phase] || [d.phase || "–", ""];
+  document.getElementById("hwin").textContent = `${R.hero_after} and ${R.hero_until}`;
+  document.getElementById("chips").innerHTML = chip(ph[0], ph[1], d.note)
+    + (d.interval ? chip(`a look every ${d.interval} s`, "") : "")
+    + (d.band_pct ? chip(`strikes within ±${d.band_pct}% of the index`, "") : "")
+    + chip("Telegram " + (d.telegram ? "on" : "off"), d.telegram ? "ok" : "", d.telegram ? "HERO and EXIT go to the alert channel" : "alerts on this page and in the desk's log only")
+    + chip(`${day(d.now)} ${(d.now || "").slice(11, 19)} IST`, "");
+  document.getElementById("note").innerHTML = (d.note ? `<div class="note">${esc(d.note)}</div>` : "")
+    + (d.error ? `<div class="note bad">${esc(d.error)}</div>` : "");
+  document.getElementById("runs").innerHTML = (d.runs || []).map(r => runCard(r, R)).join("");
+  const nx = d.next || [];
+  document.getElementById("next").innerHTML = !nx.length ? `<p class="empty">${d.phase === "waiting" ? "Read at 09:00." : "–"}</p>` :
+    `<table><tr><th>Index</th><th>Expiry</th><th>Lot</th><th>Scan</th></tr>${nx.map(x =>
+      `<tr><td><b>${esc(x.index)}</b></td><td class="l">${esc(day(x.date))}${x.today ? ' <b class="up">today</b>' : ""}</td><td>${n0(x.lot)}</td>
+       <td class="l">${x.today ? "today 09:15–15:30" : "that day 09:15–15:30, by itself"}</td></tr>`).join("")}</table>`;
+}
+load(); setInterval(() => { if (!document.hidden) load(); }, 5000);
+</script>
+"""
+
+
 def state(strategy, store, book=None):
     s = strategy.status()
     jobs = store.recent_jobs(1000)
@@ -1029,6 +1243,12 @@ def state(strategy, store, book=None):
             except Exception:
                 pass
     s["no_signal_days"] = sum(1 for r in s["days"] if not r.get("job_id"))
+    zh = getattr(strategy, "zero_hero", None)
+    if zh is not None:
+        try:
+            s["zerohero"] = zh.summary()
+        except Exception as e:
+            s["zerohero"] = {"phase": "error", "note": repr(e)[:120]}
     principal = float((s.get("rules") or {}).get("principal") or 0)
     s["capital"] = [stats.capital(jobs, principal, "live"), stats.capital(jobs, principal, "paper")] if principal else []
     if book is not None:
@@ -1091,6 +1311,13 @@ def make_handler(strategy, store, switch_mode, book=None, set_principal=None, ex
                     self._send(json.dumps(strategy.chart(jid), default=str))
                 elif path == "/logs":
                     self._send(LOGS_PAGE, "text/html; charset=utf-8")
+                elif path == "/zerohero":
+                    self._send(ZH_PAGE, "text/html; charset=utf-8")
+                elif path == "/api/zerohero":
+                    zh = getattr(strategy, "zero_hero", None)
+                    self._send(json.dumps(zh.state() if zh is not None else
+                                          {"phase": "off", "note": "not running on this desk (zero_hero in "
+                                                                   "config/btst.json, then a restart)"}, default=str))
                 elif path == "/api/logs":
                     if book is None:
                         self._send(json.dumps({"error": "no log on this desk"}), code=404)

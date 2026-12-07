@@ -4462,5 +4462,131 @@ check(f"after the -30% top-up (average {j_['position']['avg_price']}): 80 is -20
 check("the page has the rule and the exit's name", "GIFT turn" in web.PAGE and "gift_reversal" in web.PAGE
       and web.state(s32, st32)["rules"]["gift_reversal_points"] == 100)
 
+
+section("33. Zero Hero on the desk: the expiry-day scanner on the desk's login, REST only, alerts only - its page "
+        "/zerohero and a button on the desk's page (owner, 7 Dec 2026)")
+import json as _json                                              # noqa: E402
+import shutil as _shutil                                          # noqa: E402
+import tempfile as _tempfile                                      # noqa: E402
+import threading as _threading                                    # noqa: E402
+import urllib.request as _urlreq                                  # noqa: E402
+import zero_hero_scanner as Z                                     # noqa: E402
+from btst import zerohero as ZH                                   # noqa: E402
+
+_now33 = Z.now_ist
+CLK33 = {"now": datetime(2026, 12, 8, 8, 50, tzinfo=IST)}
+Z.now_ist = lambda: CLK33["now"]
+DAY33 = {x.ts.replace(second=0): x for x in Z.demo_day("NIFTY", "trend", seed=3)}
+M33 = [{"name": "NIFTY", "exch_seg": "NFO", "instrumenttype": "OPTIDX", "symbol": f"NIFTY08DEC26{int(k)}{sd}",
+        "token": f"N{int(k)}{sd}", "strike": str(k * 100), "expiry": "08DEC2026", "lotsize": "65"}
+       for k in next(iter(DAY33.values())).chain for sd in ("CE", "PE")]
+M33 += [{"name": "SENSEX", "exch_seg": "BFO", "instrumenttype": "OPTIDX", "symbol": f"SENSEX10DEC2683400{sd}",
+         "token": f"S83400{sd}", "strike": "8340000", "expiry": "10DEC2026", "lotsize": "20"} for sd in ("CE", "PE")]
+
+
+class Api33:
+    def __init__(self):
+        self.calls = []
+
+    def getMarketData(self, mode, ex):
+        self.calls.append(sum(len(v) for v in ex.values()))
+        snap = DAY33.get(CLK33["now"].replace(second=0))
+        if snap is None:
+            return {"status": False, "message": "no data", "errorcode": "AB2001"}
+        rows = []
+        for toks in ex.values():
+            for t in toks:
+                if t == "99926000":
+                    rows.append({"symbolToken": t, "ltp": snap.spot})
+                    continue
+                q = snap.chain.get(float(t[1:-2]), {}).get(t[-2:]) if t.startswith("N") else None
+                if q:
+                    rows.append({"symbolToken": t, "ltp": q.ltp, "opnInterest": q.oi, "tradeVolume": q.volume,
+                                 "depth": {"buy": [{"price": q.bid, "quantity": q.bid_qty}],
+                                           "sell": [{"price": q.ask, "quantity": q.ask_qty}]}})
+        return {"status": True, "data": {"fetched": rows}}
+
+
+tmp33, cfg33, log33, tg33 = _tempfile.mkdtemp(), {}, [], []
+api33 = Api33()
+zh33 = ZH.ZeroHeroDesk(api33, lambda: M33, cfg=lambda k, d=None: cfg33.get(k, d), log=log33.append,
+                       notify=tg33.append, now=lambda: CLK33["now"], record_dir=tmp33)
+
+
+def at33(desk, h, m, d=8):
+    CLK33["now"] = datetime(2026, 12, d, h, m, tzinfo=IST)
+    return desk.step()
+
+
+at33(zh33, 8, 50)
+check("before 09:00: waiting, the expiries not read yet", zh33.phase == "waiting" and not zh33.planned)
+at33(zh33, 9, 5)
+nx = zh33.state()["next"]
+check("09:05 on Tue 8 Dec: NIFTY expires today (scanned), SENSEX next on Thu 10 Dec; no Angel call before 09:15",
+      list(zh33.runs) == ["NIFTY"] and [(x["index"], x["today"]) for x in nx] == [("NIFTY", True), ("SENSEX", False)]
+      and zh33.phase == "waiting" and not api33.calls, str(nx))
+for h_, m_ in [(9, m) for m in range(16, 60)] + [(h, m) for h in range(10, 15) for m in range(60)] + \
+        [(15, m) for m in range(30)]:
+    w33 = at33(zh33, h_, m_)
+r33 = zh33.runs["NIFTY"]
+lv33 = [a["level"] for a in r33.alerts.rows]
+check("09:16-15:29: a look a minute here; the spot first, then 2 REST calls a look (50 tokens a call), the "
+      "next in about 20 s",
+      zh33.phase == "scanning" and r33.looks == 374 and r33.errors == 0 and api33.calls[0] == 1 and set(api33.calls[1:]) == {50, 13}
+      and 15 <= w33 <= 20, f"{r33.looks} {r33.errors} {sorted(set(api33.calls))} {w33}")
+check("the synthetic trend day: a HERO ALERT, in the desk's log; Telegram off by default",
+      "HERO ALERT" in lv33 and any("[HERO ALERT]" in x for x in log33) and not tg33, str(lv33))
+at33(zh33, 15, 31)
+st33 = zh33.state()
+v33 = st33["runs"][0]
+check("15:31: done; the page's state has the scores, triggers, strikes, the followed strike and the alerts",
+      zh33.phase == "done" and v33["date"] == "2026-12-08" and v33["lot"] == 65 and set(v33["sides"]) == {"CE", "PE"}
+      and set(v33["sides"]["CE"]["trig"]) == {"T1", "T2", "T3", "T4", "T5", "T6"} and v33["position"]
+      and len(v33["alerts"]) == len(lv33) and _json.dumps(st33, default=str) and r33.fh is None)
+sm33 = zh33.summary()
+check("the button's summary: the HERO count and the last scores", sm33["heroes"] == lv33.count("HERO ALERT") >= 1
+      and set(sm33["scores"]["NIFTY"]) == {"CE", "PE"}, str(sm33))
+rec33 = os.path.join(tmp33, "NIFTY_2026-12-08.jsonl")
+check("every look recorded for a replay", os.path.exists(rec33) and sum(1 for _ in open(rec33)) == 374)
+
+with open(rec33) as fh_:
+    keep33 = [ln for ln in fh_ if Z.Snapshot.from_json(ln).ts.hour < 13]
+with open(rec33, "w") as fh_:
+    fh_.writelines(keep33)
+cfg33["zero_hero_telegram"] = True
+log33b, tg33b = [], []
+zh33b = ZH.ZeroHeroDesk(Api33(), lambda: M33, cfg=lambda k, d=None: cfg33.get(k, d), log=log33b.append,
+                        notify=tg33b.append, now=lambda: CLK33["now"], record_dir=tmp33)
+at33(zh33b, 13, 0)
+rb = zh33b.runs["NIFTY"]
+check("a restart at 13:00: the morning played back - the 09:20 and 12:00 anchors back, its alerts kept, none "
+      "said again", rb.replayed == len(keep33) and len(rb.engine.anchors) == 2 and rb.alerts.rows
+      and all(a["replayed"] for a in rb.alerts.rows) and not tg33b
+      and not any("[WATCH]" in x or "[HERO" in x for x in log33b), f"{rb.replayed} {len(rb.alerts.rows)}")
+for h_, m_ in [(h, m) for h in range(13, 15) for m in range(60) if (h, m) > (13, 0)]:
+    at33(zh33b, h_, m_)
+check("zero_hero_telegram on: a HERO ALERT after the restart goes to the alert channel",
+      any("ZERO HERO" in x and "HERO ALERT" in x for x in tg33b), str(tg33b)[:200])
+cfg33["zero_hero"] = False
+check("zero_hero off in config: nothing read", zh33.step() == 60 and zh33.phase == "off")
+cfg33["zero_hero"] = True
+at33(zh33, 9, 30, d=9)
+check("Wed 9 Dec: no expiry - nothing scanned, the next expiry shown (this master has no later NIFTY one)",
+      zh33.phase == "no_expiry" and not zh33.runs
+      and [(x["index"], x["date"]) for x in zh33.state()["next"]] == [("SENSEX", "2026-12-10")])
+
+srv33 = web._Server(("127.0.0.1", 0), web.make_handler(SimpleNamespace(zero_hero=zh33b), None, None))
+_threading.Thread(target=srv33.serve_forever, daemon=True).start()
+b33 = f"http://127.0.0.1:{srv33.server_address[1]}"
+p33 = _urlreq.urlopen(b33 + "/zerohero").read().decode()
+j33 = _json.loads(_urlreq.urlopen(b33 + "/api/zerohero").read())
+h33 = _urlreq.urlopen(b33 + "/").read().decode()
+check("the web: /zerohero is the page, /api/zerohero its state, the desk's page has the ⚡ Zero Hero button",
+      "<title>Zero Hero</title>" in p33 and j33["runs"][0]["index"] == "NIFTY" and 'id="zhbtn"' in h33
+      and 'href="/zerohero"' in h33)
+srv33.shutdown()
+Z.now_ist = _now33
+_shutil.rmtree(tmp33)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)
