@@ -190,7 +190,7 @@ const SCEN = {hold: "No top-up", topup_50: "Topped up 50%: target trailing",
   topup_100: "Topped up 100%: target = average + 10%", topup_limit: "Limit buy filled: the target trailing on, floor average + 10%",
   hold_small_loss: "Down ≤ 20%: target held", average_down: "Averaged (old rule)", average_down_deep: "Averaged, trailing (old rule)",
   average_down_failed: "Average-down buy failed", average_down_skipped: "Average down skipped", closed_on_entry_day: "Closed on the entry day"};
-const EXIT = {target: "Target hit", "target (watched)": "Target hit (watched)", time_exit: "Time exit", new_signal: "Sold for the next signal", overdue_exit: "Exit at the next open (missed day)",
+const EXIT = {gift_reversal: "GIFT turned against us - sold early", target: "Target hit", "target (watched)": "Target hit (watched)", time_exit: "Time exit", new_signal: "Sold for the next signal", overdue_exit: "Exit at the next open (missed day)",
   manual_exit: "Exited from the page"};
 const MARKET = {open: ["Market open", "ok"], preopen: ["Pre-open", "mid"], closed: ["Market closed", ""], weekend: ["Weekend", ""], holiday: ["Holiday", ""]};
 const OPEN_ROWS = new Set();
@@ -320,6 +320,9 @@ function plan(d, j, p){
       : gt.action === "unread" ? "not read in time - the target stayed"
       : gt.action === "dropped" ? `the change to ${n2(gt.target)} came after a top-up - not used`
       : `${giftWhy(gt, R)} - the target stays ${n2(gt.target_before)}`}</td></tr>`;
+  const gr = j.gift_reversal;
+  const grRow = R.gift_reversal_enabled === false ? "" : `<tr><td>GIFT turn</td><td>${gr ? `${tms(gr.first_at)}: GIFT ${n2(gr.gift)}, ${n0(gr.against)} points against our ${side} since ${n2(gr.ref)} · the trade ${pc(gr.pnl_pct)} · <b class="${gr.action === "sold" ? "down" : ""}">${gr.action === "sold" ? "sold at market" : `held (-${R.gift_reversal_max_loss_pct}% or worse) - sold once better than -${R.gift_reversal_max_loss_pct}%`}</b>`
+    : `from ${esc(R.gift_reversal_from)}: GIFT ${R.gift_reversal_points}+ points against our ${side} from its ${esc(R.gift_target_at)} price${gt && num(gt.price) ? " (" + n2(gt.price) + ")" : ""} → sold at market at once if the trade is in profit or down less than ${R.gift_reversal_max_loss_pct}%; checked on every GIFT price`}</td></tr>`;
   if (j.decision){
     const dec = j.decision, tr = j.trail, ups = j.topups || [], lt = j.limit_topup, lim = !!(lt && lt.ok), done = j.topped_pct || 0;
     const lim2 = !!(j.limit_topup2 && j.limit_topup2.ok);
@@ -335,17 +338,17 @@ function plan(d, j, p){
       ${limRow}${nextRow}
       ${tr ? `<tr><td>Trailing</td><td>${tr.active ? "on" : "stopped"}: from ${n2(tr.initial)}, 1 point per point below ${n2(tr.ref)} (lowest ${n2(tr.low)}), floor ${n2(tr.floor)} · ${(tr.steps || []).length} step(s)${tr.stop_reason ? " · " + esc(tr.stop_reason) : ""}</td></tr>` : ""}
       <tr><td>Target</td><td>${n2(t)} — sells the whole position (${n0(p.qty)}) when reached</td></tr>
-      <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}</table></div>`;
+      <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}${grRow}</table></div>`;
   }
   if (xp) return `<div class="plan"><div class="k">Next-day plan — ${day(d.next_session)}, the option's expiry day, tracked live from ${esc(R.market_open)}</div><table>
     ${xRow}<tr><td>Above ${n2(base * (1 - xl / 100))}</td><td>keep the target ${n2(t)} - no other top-up, no trailing</td></tr>
-    <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} that day if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}</table></div>`;
+    <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} that day if the target is not hit</td></tr>${hedgeRow}${giftRow}${gtRow}${grRow}</table></div>`;
   return `<div class="plan"><div class="k">Next-day plan — ${day(d.next_session)}, tracked live from ${esc(R.market_open)}</div><table>
     ${xRow}<tr><td>Above ${n2(base * (1 - l1 / 100))}</td><td>(down < ${l1}%) keep the target ${n2(t)}${lp > 0 ? `; opened at ${n2(base * (1 - l1 / 100))} or above, a LIMIT BUY for the other ${100 - half}% goes in at once at ${n2(base * (1 - lp / 100))} (-${lp}%; ${lots(first * (100 - half) / 100)} at that price) instead of the -${l2}% buy; filled → the target keeps trailing 1 point per point, floor the new average + ${fl}%` : ""}</td></tr>
     <tr><td>At ${n2(base * (1 - l1 / 100))}</td><td>(-${l1}%) add ${half}% (${lots(first * half / 100)}); ${xp ? `target = the new average + ${fl}%` : `${cut ? `target cut ${cut}% (≈${n2(t * (1 - cut / 100))}); then` : `the target (${n2(t)}) not cut;`} 1 point lower per point below that buy, never under the new average + ${fl}%`}</td></tr>
     <tr><td>At ${n2(base * (1 - l2 / 100))}</td><td>(-${l2}%) add the other ${100 - half}% (${lots(first * (100 - half) / 100)}); target = the new average + ${fl}%${lp > 0 ? ` - only if it opened below -${l1}% (else the limit buy)` : ""}</td></tr>
     <tr><td>Opens ≤ ${n2(base * (1 - l2 / 100))}</td><td>(already -${l2}%) add 100% (${lots(first)}) at once; target = the new average + ${fl}%</td></tr>
-    <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} that day if the target is not hit</td></tr>${giftRow}${gtRow}</table></div>`;
+    <tr><td>Exit</td><td>at market at ${esc(R.exit_at)} that day if the target is not hit</td></tr>${giftRow}${gtRow}${grRow}</table></div>`;
 }
 
 const CHARTS = {}, CHART_AT = {};

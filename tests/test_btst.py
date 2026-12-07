@@ -4347,5 +4347,120 @@ check("the option's expiry day: no cut - -30% does nothing, the target stays 210
       not j_.get("topups") and j_["target_price"] == 210.0)
 check("the page shows the 25% cut", web.state(s31, st31)["rules"]["target_cut_pct"] == 25.0)
 
+section("32. GIFT Nifty turning against the trade: from 09:35, 100+ points against since its 09:11 price - sold "
+        "at market if in profit or down less than 10% (owner, 7 Dec 2026)")
+G32 = {k: _shipped[k] for k in ("gift_reversal_enabled", "gift_reversal_from", "gift_reversal_points",
+                                "gift_reversal_max_loss_pct", "gift_reversal_fresh_sec")}
+check("config/btst.json and the code's defaults: on, from 09:35, 100 points, -10%, GIFT fresh within 30 s",
+      G32 == {"gift_reversal_enabled": True, "gift_reversal_from": "09:35", "gift_reversal_points": 100,
+              "gift_reversal_max_loss_pct": 10, "gift_reversal_fresh_sec": 30}
+      and all(_strat.RULE_DEFAULTS[k] == v for k, v in G32.items()), str(G32))
+
+
+def gift32(s_, px, h, mi, read=None):
+    """The recorder's latest GIFT Nifty price, read at h:mi (or `read` minutes earlier)."""
+    r = datetime(2026, 10, 23, h, mi - (read or 0), tzinfo=IST)
+    s_.gift_rec = SimpleNamespace(live={"status": "recording", "last": px, "at": r.isoformat(),
+                                        "read_at": r.isoformat()})
+
+
+def day32(n, open_px, cfg=None, ref=26000.0, side=None):
+    """new_day's CE trade (100 x 260, signal 105, target 210), GIFT 26,000 at the 09:11 read."""
+    s_, st_, b_, lg_, sent_ = new_day(n, open_px, cfg={**G32, **(cfg or {})})
+    j_ = st_.open_job()
+    gt = {"at": "2026-10-23T09:11:00+05:30", "price": ref, "action": "kept"} if ref else {"action": "unread"}
+    upd = {"gift_target": gt}
+    if side:
+        upd["signal"] = dict(j_["signal"], side=side)
+    st_.update_job(j_["job_id"], set_=upd)
+    return s_, st_, j_["job_id"], sent_
+
+
+s32, st32, id32, sent32 = day32(100, 102.0)
+gift32(s32, 25880.0, 9, 30)
+px26(9, 30, 104.0, s32)
+check("09:30, GIFT 120 points down for our CE, the trade +4%: before 09:35 - nothing",
+      st32.get_job(id32)["status"] == "open")
+gift32(s32, 25920.0, 9, 36)
+px26(9, 36, 104.0, s32)
+check("09:36, GIFT 80 points down: under 100 - held", st32.get_job(id32)["status"] == "open")
+gift32(s32, 25900.0, 9, 37)
+px26(9, 37, 104.0, s32)
+j_ = st32.get_job(id32)
+check("09:37, GIFT 100 points down (26,000 -> 25,900), the trade +4%: sold at market at once (104), not waiting "
+      "for the 210 target", j_["status"] == "closed" and j_["result"]["exit_reason"] == "gift_reversal"
+      and j_["result"]["exit_price"] == 104.0, str(j_.get("result"))[:200])
+check("...the resting limit top-up cancelled with it",
+      (j_.get("limit_topup") or {}).get("final") is True, str(j_.get("limit_topup"))[:200])
+check("...kept on the job and said on Telegram",
+      (j_.get("gift_reversal") or {}).get("action") == "sold" and j_["gift_reversal"]["against"] == 100.0
+      and j_["gift_reversal"]["ref"] == 26000.0 and j_["gift_reversal"]["gift"] == 25900.0
+      and any("100 points against our CE" in x and "selling at market now" in x and "+4.0%" in x for x in sent32),
+      str([x for x in sent32 if "GIFT" in x])[:300])
+
+s_, st_, id_, sent_ = day32(101, 95.0)
+gift32(s_, 25850.0, 9, 40)
+px26(9, 40, 88.0, s_)
+gift32(s_, 25850.0, 9, 41)
+px26(9, 41, 87.0, s_)
+j_ = st_.get_job(id_)
+check("GIFT 150 down, the trade -12% then -13%: held - said once, the rules go on",
+      j_["status"] == "open" and (j_.get("gift_reversal") or {}).get("action") == "held"
+      and sum("held, the rules go on" in x for x in sent_) == 1, str(j_.get("gift_reversal"))[:200])
+gift32(s_, 25850.0, 9, 45)
+px26(9, 45, 91.0, s_)
+j_ = st_.get_job(id_)
+check("...09:45, back to -9% with GIFT still 150 down: sold at market (91)",
+      j_["status"] == "closed" and j_["result"]["exit_reason"] == "gift_reversal" and j_["result"]["exit_price"] == 91.0,
+      str(j_.get("result"))[:200])
+
+s_, st_, id_, sent_ = day32(102, 100.0)
+gift32(s_, 25850.0, 9, 40)
+px26(9, 40, 88.0, s_)
+gift32(s_, 25950.0, 9, 45)
+px26(9, 45, 95.0, s_)
+check("held at -12%; then GIFT back to 50 down and the trade -5%: not 100 against any more - stays open",
+      st_.get_job(id_)["status"] == "open")
+
+s_, st_, id_, sent_ = day32(103, 100.0)
+gift32(s_, 25850.0, 9, 40, read=2)
+px26(9, 40, 105.0, s_)
+check("GIFT 150 down but read 2 minutes ago (the recorder stuck): nothing", st_.get_job(id_)["status"] == "open")
+s_.gift_rec = SimpleNamespace(live={"status": "closed"})
+px26(9, 41, 105.0, s_)
+check("...GIFT not recording: nothing", st_.get_job(id_)["status"] == "open")
+
+s_, st_, id_, sent_ = day32(104, 100.0, side="PE")
+gift32(s_, 25850.0, 9, 40)
+px26(9, 40, 105.0, s_)
+check("a PE trade: GIFT 150 DOWN is for us - nothing", st_.get_job(id_)["status"] == "open")
+gift32(s_, 26120.0, 9, 41)
+px26(9, 41, 105.0, s_)
+j_ = st_.get_job(id_)
+check("...GIFT 120 UP is against a PE: sold", j_["status"] == "closed" and j_["result"]["exit_reason"] == "gift_reversal")
+
+s_, st_, id_, sent_ = day32(105, 100.0, cfg={"gift_reversal_enabled": False})
+gift32(s_, 25800.0, 9, 40)
+px26(9, 40, 105.0, s_)
+check("gift_reversal_enabled false: nothing", st_.get_job(id_)["status"] == "open")
+
+s_, st_, id_, sent_ = day32(106, 100.0, ref=None)
+gift32(s_, 25800.0, 9, 40)
+px26(9, 40, 105.0, s_)
+check("GIFT not read at 09:11 (no price to measure from): nothing", st_.get_job(id_)["status"] == "open")
+
+s_, st_, id_, sent_ = day32(107, 72.0)
+px26(10, 0, 70.0, s_)
+j_ = st_.get_job(id_)
+gift32(s_, 25880.0, 10, 5)
+px26(10, 5, 80.0, s_)
+j2 = st_.get_job(id_)
+check(f"after the -30% top-up (average {j_['position']['avg_price']}): 80 is -20% on the first buy but "
+      f"{100 * (80 - j_['position']['avg_price']) / j_['position']['avg_price']:.1f}% on the average - GIFT 120 down: sold",
+      j_["topped_pct"] == 50 and j2["status"] == "closed" and j2["result"]["exit_reason"] == "gift_reversal",
+      str(j2.get("result"))[:200])
+check("the page has the rule and the exit's name", "GIFT turn" in web.PAGE and "gift_reversal" in web.PAGE
+      and web.state(s32, st32)["rules"]["gift_reversal_points"] == 100)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

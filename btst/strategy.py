@@ -67,6 +67,13 @@ against us, or over 50 and under gift_target_min_points (160): the target
 stays; from 160 - min(3.9, 2 + (g - 100) / 100 - d) x the signal's price, d
 gift_target_deduct (0.2: 190 points, 2.7 x). The top-ups and the trailing
 above then work from that target as from the 2 x.
+GIFT Nifty turning (owner, 7 Dec 2026): from gift_reversal_from (09:35) on
+D+1, on every fresh GIFT price (the recorder reads it every second), GIFT
+gift_reversal_points (100) or more against the trade (down for a CE, up for a
+PE) from its 09:11 price: in profit, or down less than
+gift_reversal_max_loss_pct (10%) on the average, the trade is sold at market
+at once - the target not waited for; down 10% or more it is held, the rules
+above go on, and it is checked again on every new price (_gift_reversal).
 Every target change (placed, AMO, trailed, replaced) is kept on the job
 (target_history), and the trailing state (trail) with each step.
 The exchange cancels every order at the close. Live, the target goes back in
@@ -133,7 +140,9 @@ RULE_DEFAULTS = {"exit_at": "15:30", "exit_for_new_signal": True, "topup_first_l
                  "gift_check_at": "01:00", "gift_base_at": "16:35", "gift_base_until": "17:00",
                  "gift_target_at": "09:11", "gift_target_min_points": 160.0,
                  "gift_target_max_mult": 3.9, "gift_target_deduct": 0.2, "gift_target_until": "09:15",
-                 "gift_target_small_points": 50.0, "gift_target_small_mult": 1.72}
+                 "gift_target_small_points": 50.0, "gift_target_small_mult": 1.72,
+                 "gift_reversal_enabled": True, "gift_reversal_from": "09:35", "gift_reversal_points": 100.0,
+                 "gift_reversal_max_loss_pct": 10.0, "gift_reversal_fresh_sec": 30}
 
 
 def _no_channel(job):
@@ -643,12 +652,72 @@ class BtstStrategy:
             self._log("exit", f"{self.c('exit_at', '15:30')} reached - target not hit, closing at market", "TRADE")
             self._exit_market(job, "time_exit")
             return
+        if self._gift_reversal(job, ltp):
+            return
         if self._limit_topup_check(self.store.get_job(jid) or job):
             return
         if self._topup_rules(self.store.get_job(jid) or job, ltp):
             return
         if (job.get("trail") or {}).get("active"):
             self._trail(job, ltp)
+
+    # ── GIFT Nifty turning against the trade (owner, 7 Dec 2026) ──────────
+    def _gift_reversal(self, job, ltp):
+        """From gift_reversal_from (09:35) on the next session, on every fresh
+        GIFT Nifty price (the recorder's, read every gift_record_sec): GIFT
+        gift_reversal_points (100) or more against the trade - down for a CE,
+        up for a PE - from its price at the morning read (gift_target_at,
+        09:11; 180+ then 80+ for a CE is 100 down): the market may be turning.
+        The trade in profit, or down less than gift_reversal_max_loss_pct (10%)
+        on its average: sold at market at once, the target not waited for.
+        Down 10% or more: held (said once), the rules go on, and it is checked
+        again on every new price - sold the moment it is better than -10%
+        while GIFT is still 100+ against. No 09:11 price, or GIFT not recording
+        or older than gift_reversal_fresh_sec (30 s): nothing. True if it sold."""
+        if not self.c("gift_reversal_enabled", True) or not ltp:
+            return False
+        now = self.now()
+        if _secs(now) < _hm(self.c("gift_reversal_from", "09:35")):
+            return False
+        gt = job.get("gift_target") or {}
+        live = dict(self.gift_rec.live) if self.gift_rec is not None else {}
+        if gt.get("price") is None or live.get("status") != "recording" or live.get("last") is None:
+            return False
+        try:
+            age = (now - datetime.fromisoformat(live.get("read_at") or live["at"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            return False
+        if age > float(self.c("gift_reversal_fresh_sec", 30)):
+            return False
+        side = (job.get("signal") or {}).get("side", "")
+        ref, gift = float(gt["price"]), float(live["last"])
+        against = ref - gift if side == "CE" else gift - ref
+        pts = float(self.c("gift_reversal_points", 100.0))
+        if against < pts - 1e-9:
+            return False
+        jid, avg = job["job_id"], float(job["position"]["avg_price"])
+        pct = 100.0 * (float(ltp) - avg) / avg
+        lim = float(self.c("gift_reversal_max_loss_pct", 10.0))
+        rec = dict(job.get("gift_reversal") or {})
+        seen = {"ref": ref, "ref_at": gt.get("at"), "gift": gift, "gift_at": live.get("at"),
+                "against": round(against, 2), "ltp": float(ltp), "pnl_pct": round(pct, 2)}
+        what = (f"GIFT Nifty {gift:,.1f} is {against:.0f} points against our {side} since its "
+                f"{str(gt.get('at') or '')[11:16]} price {ref:,.1f} ({pts:g}+)")
+        if pct > -lim:
+            if rec.get("action") != "sold":
+                self.store.update_job(jid, set_={"gift_reversal": dict(rec, **seen, action="sold", sold_at=self._ts(),
+                                                                       first_at=rec.get("first_at") or self._ts())})
+                self._say(f"{what} - the market may be turning: the trade is {pct:+.1f}% (better than -{lim:g}%) - "
+                          f"selling at market now, not waiting for the target {float(job['target_price']):.2f}",
+                          jid, True, "exit", "TRADE")
+            self._exit_market(self.store.get_job(jid) or job, "gift_reversal")
+            return True
+        if not rec.get("held_at"):
+            self.store.update_job(jid, set_={"gift_reversal": dict(seen, action="held", held_at=self._ts(),
+                                                                   first_at=self._ts())})
+            self._say(f"{what}, but the trade is {pct:+.1f}% (-{lim:g}% or worse) - held, the rules go on; sold the "
+                      f"moment it is better than -{lim:g}% while GIFT stays {pts:g}+ against", jid, True, "exit", "WARN")
+        return False
 
     def _status_line(self, job, ltp, st):
         """Every log_status_sec while a trade is open: where it stands."""
