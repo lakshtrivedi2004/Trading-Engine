@@ -54,6 +54,40 @@ def _api_variety(variety):
     return variety if variety in ("STOPLOSS", "ROBO") else "NORMAL"
 
 
+def buying_power(d):
+    """(rupees, how) - what the account can spend on buying an option now, from Angel's RMS limits
+    (rmsLimit()["data"]).
+
+    availablecash is the morning's cash: it does not move with the day's trades. utiliseddebits does - above
+    0 for premium / margin taken today, below 0 for the credit of what was sold today, and that credit buys
+    the same day. The BTST sells yesterday's trade in the day and buys the next at 15:15 - 15:45, so the
+    smaller of availablecash and net (run_bot.live_funds, 11 Oct) read only the morning's cash: 7 Dec Rs 25,506
+    (Rs 26,761 needed) and 8 Dec Rs 5,752 while Angel's net was Rs 51,264 after a CE sold at 10:15 for
+    Rs 46,800 - both signals refused (owner, 8 Dec 2026: "baar baar fund galat kyo detect hota - fix karo").
+    Now: the cash + money added today - today's debits (a credit adds), never above Angel's own net;
+    collateral (pledged shares) is left out - it cannot pay an option's premium."""
+    def num(k):
+        v = d.get(k)
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+    ac, net, ud, payin = num("availablecash"), num("net"), num("utiliseddebits"), num("availableintradaypayin")
+    cash = (ac or 0.0) + (payin or 0.0) - (ud or 0.0)
+    parts = [f"availablecash {ac or 0:,.0f}"]
+    if payin:
+        parts.append(f"+ added today {payin:,.0f}")
+    if ud:
+        parts.append(f"+ today's credit {-ud:,.0f}" if ud < 0 else f"- used today {ud:,.0f}")
+    how = " ".join(parts) + f" = {cash:,.0f}"
+    if net is not None:
+        how += f"; Angel's net {net:,.0f}"
+        v = min(cash, net)
+    else:
+        v = cash
+    return max(0.0, round(v, 2)), how
+
+
 class AngelBtstBroker:
     mode = "live"
 
@@ -111,9 +145,19 @@ class AngelBtstBroker:
         return out
 
     def funds(self):
-        from run_bot import live_funds
-        v, src = live_funds(self.api)
-        self.log(fmt("INFO" if v else "WARN", "broker", f"funds Rs {v:,.0f} ({src})"))
+        """What the account can spend on an option now (buying_power), from Angel's RMS limits. Unreadable:
+        0 - the signal is not traded, as before."""
+        try:
+            r = self.api.rmsLimit() or {}
+        except Exception as e:
+            self.log(fmt("WARN", "broker", f"funds Rs 0 (rmsLimit failed: {e!r})"))
+            return 0.0
+        d = r.get("data") if isinstance(r, dict) else None
+        if not isinstance(d, dict) or not d:
+            self.log(fmt("WARN", "broker", f"funds Rs 0 (rmsLimit returned {str(r)[:120]})"))
+            return 0.0
+        v, how = buying_power(d)
+        self.log(fmt("INFO" if v else "WARN", "broker", f"funds Rs {v:,.0f} ({how})"))
         return v
 
     def net_qty(self, c):

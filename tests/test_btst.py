@@ -4662,5 +4662,53 @@ web.EXPIRY_URL = "http://127.0.0.1:9100"
 Z.now_ist = _now33
 _shutil.rmtree(tmp33)
 
+
+section("34. The funds a signal can use: the morning's cash + today's sale credit, never above Angel's net "
+        "(owner, 8 Dec 2026: 'baar baar fund galat kyo detect hota - fix karo')")
+from btst.broker import AngelBtstBroker as _ABB, buying_power as _bp    # noqa: E402
+RMS_8DEC = {"availablecash": "5751.7200", "availableintradaypayin": "0.0000", "availablelimitmargin": "0.0000",
+            "collateral": "0.0000", "m2mrealized": "0.0000", "m2munrealized": "0.0000", "net": "51264.1046",
+            "utiliseddebits": "-45512.3846", "utilisedexposure": None, "utilisedpayout": "5751.7200"}
+v34, how34 = _bp(RMS_8DEC)
+check("8 Dec 15:29 (a CE sold at 10:15): Rs 51,264 - the morning's Rs 5,752 + the day's credit Rs 45,512, as Angel's "
+      "net; the SENSEX signal (Rs 28,157 needed) would have gone in", abs(v34 - 51264.10) < 0.01 and v34 > 28157
+      and "today's credit 45,512" in how34, how34)
+v34, how34 = _bp({"availablecash": "60000", "utiliseddebits": "10000", "net": "50000"})
+check("premium already used today (debits above 0): the cash less it - Rs 50,000", v34 == 50000.0 and "used today" in how34, how34)
+v34, how34 = _bp({"availablecash": "10000", "collateral": "40000", "utiliseddebits": "0", "net": "50000"})
+check("pledged shares (collateral) in Angel's net cannot pay a premium: Rs 10,000, not 50,000", v34 == 10000.0, how34)
+v34, _ = _bp({"availablecash": "20000", "availableintradaypayin": "15000", "utiliseddebits": "0", "net": "35000"})
+check("money added today counts", v34 == 35000.0)
+v34, _ = _bp({"availablecash": "20000", "utiliseddebits": "-30000", "net": "42000"})
+check("never above Angel's own net (a credit Angel holds back)", v34 == 42000.0)
+v34, _ = _bp({"availablecash": "20000"})
+check("no net / debits in the answer: the cash as it is", v34 == 20000.0)
+v34, _ = _bp({"availablecash": "5000", "utiliseddebits": "9000", "net": "-4000"})
+check("more used than held: 0, never below", v34 == 0.0)
+said34 = []
+
+
+class _RmsApi:
+    def __init__(self, answer=None, boom=None):
+        self.answer, self.boom = answer, boom
+
+    def rmsLimit(self):
+        if self.boom:
+            raise self.boom
+        return self.answer
+
+
+b34 = _ABB(_RmsApi({"status": True, "data": RMS_8DEC}), log=said34.append)
+f34 = b34.funds()
+check("the live broker's funds(): Rs 51,264, and the log says how it was worked out",
+      abs(f34 - 51264.10) < 0.01 and any("today's credit 45,512" in x and "Angel's net 51,264" in x for x in said34),
+      said34[-1] if said34 else "")
+check("rmsLimit unreadable / refused: Rs 0 - not traded, as before",
+      _ABB(_RmsApi(boom=OSError("net down")), log=said34.append).funds() == 0.0
+      and _ABB(_RmsApi({"status": False, "message": "x"}), log=said34.append).funds() == 0.0)
+import run_bot as _rb                                              # noqa: E402
+check("trading-engine-dev's own live_funds untouched (the smaller of availablecash and net)",
+      _rb.live_funds(_RmsApi({"status": True, "data": RMS_8DEC}))[0] == 5751.72)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)
