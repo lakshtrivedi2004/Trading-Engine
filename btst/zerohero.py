@@ -339,7 +339,8 @@ class ZeroHeroDesk:
 
     # -- the paper trades' days (MongoDB zero_hero_days)
     def _col(self):
-        return getattr(self.store, "zero_hero", None) or self.store.db[COLLECTION]
+        c = getattr(self.store, "zero_hero", None)
+        return c if c is not None else self.store.db[COLLECTION]
 
     def _load_history(self):
         self.history_loaded = True

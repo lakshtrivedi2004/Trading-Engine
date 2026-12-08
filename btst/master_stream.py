@@ -78,11 +78,17 @@ class DailyOptions:
         self.log, self.today = log, today or (lambda: now_ist().date())
         self.desk_cache, self.own_cache, self.max_age_h, self.download = desk_cache, own_cache, max_age_h, download
         self.day, self.rows, self.source = None, None, None
+        import threading
+        self.lock = threading.Lock()          # Zero Hero and the recorder ask at once: one read, not two
 
     def _fresh(self, path):
         return os.path.exists(path) and (time.time() - os.path.getmtime(path)) / 3600.0 < self.max_age_h
 
     def __call__(self):
+        with self.lock:
+            return self._load()
+
+    def _load(self):
         d = self.today()
         if self.day == d and self.rows:
             return self.rows

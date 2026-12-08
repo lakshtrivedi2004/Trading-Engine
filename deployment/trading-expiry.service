@@ -22,6 +22,8 @@ User=root
 WorkingDirectory=/root/dev/Trading-Engine
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/root/dev/Trading-Engine/deployment/run_expiry.sh
+StandardOutput=append:/root/dev/Trading-Engine/expiry.log
+StandardError=append:/root/dev/Trading-Engine/expiry.log
 Restart=on-failure
 RestartSec=30
 KillSignal=SIGTERM

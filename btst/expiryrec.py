@@ -767,6 +767,10 @@ class ExpiryRecorder:
             stop.wait(wait)
         self._end_day()
 
+    def _days_col(self):
+        c = getattr(self.store, "expiry_days", None)        # a pymongo Collection has no truth value
+        return c if c is not None else self.store.db["expiry_days"]
+
     # -- after the close: gzip, GCS, MongoDB
     def _finalize_async(self, d):
         if d.finalizing:
@@ -809,7 +813,7 @@ class ExpiryRecorder:
                 with open(mp, "rb") as fh:
                     minutes_gz = fh.read()
             if self.store is not None:
-                col = getattr(self.store, "expiry_days", None) or self.store.db["expiry_days"]
+                col = self._days_col()
                 doc = {k: v for k, v in meta.items() if k not in ("options", "finalized")}
                 doc.update(files=files, gcs=fin.get("gcs"), ticks=files.get("ticks.csv.gz", {}).get("rows"),
                            seconds=files.get("derived_1s.csv.gz", {}).get("rows"), minutes_gz=minutes_gz,
@@ -886,7 +890,7 @@ class ExpiryRecorder:
         out = {}
         if self.store is not None:
             try:
-                col = getattr(self.store, "expiry_days", None) or self.store.db["expiry_days"]
+                col = self._days_col()
                 for doc in col.find({}, {"minutes_gz": 0}):
                     doc.pop("minutes_gz", None)
                     out[doc["_id"]] = doc
@@ -930,7 +934,7 @@ class ExpiryRecorder:
             else:
                 lines = []
                 if self.store is not None:
-                    col = getattr(self.store, "expiry_days", None) or self.store.db["expiry_days"]
+                    col = self._days_col()
                     doc = col.find_one({"_id": f"{index}-{date}"}) or {}
                     if doc.get("minutes_gz"):
                         lines = [ln for ln in gzip.decompress(bytes(doc["minutes_gz"])).decode().splitlines() if ln.strip()]
@@ -947,7 +951,7 @@ class ExpiryRecorder:
             with open(p) as fh:
                 return json.load(fh)
         if self.store is not None:
-            col = getattr(self.store, "expiry_days", None) or self.store.db["expiry_days"]
+            col = self._days_col()
             doc = col.find_one({"_id": f"{index}-{date}"})
             if doc:
                 doc.pop("minutes_gz", None)
