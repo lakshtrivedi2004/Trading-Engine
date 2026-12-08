@@ -4463,8 +4463,8 @@ check("the page has the rule and the exit's name", "GIFT turn" in web.PAGE and "
       and web.state(s32, st32)["rules"]["gift_reversal_points"] == 100)
 
 
-section("33. Zero Hero on the desk: the expiry-day scanner on the desk's login, REST only, alerts only - its page "
-        "/zerohero and a button on the desk's page (owner, 7 Dec 2026)")
+section("33. Zero Hero: the expiry-day scanner, alerts and a paper trade - in the expiry service since 8 Dec; "
+        "/zerohero through the desk's page (owner, 7-8 Dec 2026)")
 import json as _json                                              # noqa: E402
 import shutil as _shutil                                          # noqa: E402
 import tempfile as _tempfile                                      # noqa: E402
@@ -4509,8 +4509,9 @@ class Api33:
 
 tmp33, cfg33, log33, tg33 = _tempfile.mkdtemp(), {}, [], []
 api33 = Api33()
+ms33 = MongoStore(client=_Client(), db_name="zh33")
 zh33 = ZH.ZeroHeroDesk(api33, lambda: M33, cfg=lambda k, d=None: cfg33.get(k, d), log=log33.append,
-                       notify=tg33.append, now=lambda: CLK33["now"], record_dir=tmp33)
+                       notify=tg33.append, now=lambda: CLK33["now"], record_dir=tmp33, store=ms33)
 
 
 def at33(desk, h, m, d=8):
@@ -4548,6 +4549,69 @@ check("the button's summary: the HERO count and the last scores", sm33["heroes"]
       and set(sm33["scores"]["NIFTY"]) == {"CE", "PE"}, str(sm33))
 rec33 = os.path.join(tmp33, "NIFTY_2026-12-08.jsonl")
 check("every look recorded for a replay", os.path.exists(rec33) and sum(1 for _ in open(rec33)) == 374)
+c0 = v33["sides"]["CE"]["cands"][0]
+check("the strike table: IV (intrinsic value) 0 for an OTM strike, TV (time value) = the LTP",
+      c0["intrinsic"] == 0.0 and abs(c0["time_value"] - c0["ltp"]) < 1e-9, str(c0))
+
+# the paper trade (owner, 8 Dec 2026): expiry day only, NIFTY from 13:30, one a day, kept per day with why
+doc33 = ms33.zero_hero.find_one({"_id": "NIFTY-2026-12-08"})
+tr33 = (doc33 or {}).get("trade") or {}
+e33 = tr33.get("entry") or {}
+buys33 = [a for a in r33.alerts.rows if a["level"] == "PAPER BUY"]
+check("paper trade: one buy, at the first HERO setup from 13:30 (none at the 12:54 WATCH / before 13:30), the "
+      "scanner's first strike, 2 lots at the ask",
+      len(buys33) == 1 and "13:30:00" <= e33.get("t", "") <= "14:55:00" and tr33["qty"] == 130 and tr33["lots"] == 2
+      and e33["price"] > 0 and e33["score"] >= 5 and {"T1", "T6"} <= set(e33["triggers"]), str(e33)[:300])
+check("its record says which strategy and why: zero-hero v1, its rules, the score, triggers, spot, wall, IV / TV",
+      doc33["strategy"] == "zero-hero v1" and doc33["rules"]["from"] == "13:30" and e33["why"].startswith("HERO setup at")
+      and "intrinsic" in e33 and "time_value" in e33 and e33["spot"] > 0 and e33["cands"], str(doc33.get("rules")))
+res33 = doc33.get("result") or {}
+check("closed by the rules; the result after charges; the day's figures kept",
+      doc33["status"] == "closed" and tr33["qty_open"] == 0 and sum(x["qty"] for x in tr33["exits"]) == 130
+      and res33["charges"] > 0 and abs(res33["net"] - (res33["gross"] - res33["charges"])) < 0.02
+      and doc33["day"]["looks"] == 374 and doc33["day"]["heroes"] >= 1 and doc33["day"]["max_score"]["CE"] >= 5,
+      f"{[(x['at'], x['qty'], x['price'], x['why']) for x in tr33.get('exits', [])]} {res33}")
+hs33 = zh33.state()
+check("the page's history: the day and the summary (1 trade, net after charges)",
+      hs33["history"][0]["_id"] == "NIFTY-2026-12-08" and hs33["history_summary"]["trades"] == 1
+      and hs33["history_summary"]["net"] == res33["net"] and hs33["runs"][0]["paper"]["status"] == "closed")
+log33c, tg33c = [], []
+zh33c = ZH.ZeroHeroDesk(Api33(), lambda: M33, cfg=lambda k, d=None: cfg33.get(k, d), log=log33c.append,
+                        notify=tg33c.append, now=lambda: CLK33["now"], record_dir=tmp33,
+                        store=MongoStore(client=_Client(), db_name="zh33c"))
+at33(zh33c, 15, 40)
+dc = zh33c.runs["NIFTY"].paper
+check("a restart after the close: the day played back from its recording gives the same paper trade, recorded, "
+      "nothing said again", dc.status == "closed" and dc.trade["entry"]["t"] == e33["t"]
+      and dc.trade["strike"] == tr33["strike"] and dc.result["net"] == res33["net"] and not tg33c
+      and not any("PAPER BUY" in x for x in log33c), f"{dc.status} {dc.result}")
+
+import datetime as _dt                                            # noqa: E402
+_sv = []
+_al = ZH._Alerts(lambda m: None)
+_pp = ZH.Paper("SENSEX", "10-Dec-2026", 20, _dt.date(2026, 12, 10), lambda k, d=None: d, _al, _sv.append)
+_eng = Z.Engine("SENSEX", _al)
+for x_ in Z.demo_day("SENSEX", "trend", seed=1):
+    _al.ts = x_.ts
+    o_ = _eng.update(x_)
+    if o_:
+        _pp.look(x_, o_)
+_pp.finalize()
+check("SENSEX: from 12:00 (a setup at 12:50 taken), qty 2 lots of 20", _pp.trade and "12:00:00" <= _pp.trade["entry"]["t"]
+      < "13:30:00" and _pp.trade["qty"] == 40 and _sv[-1]["status"] == "closed", str((_pp.trade or {}).get("entry", {}).get("t")))
+_sv = []
+_al = ZH._Alerts(lambda m: None)
+_pp = ZH.Paper("NIFTY", "08-Dec-2026", 65, _dt.date(2026, 12, 8), lambda k, d=None: d, _al, _sv.append)
+_eng = Z.Engine("NIFTY", _al)
+for x_ in Z.demo_day("NIFTY", "dead", seed=1):
+    _al.ts = x_.ts
+    o_ = _eng.update(x_)
+    if o_:
+        _pp.look(x_, o_)
+_pp.finalize()
+check("a dead day: no trade - recorded with why (it did not look right, the best scores)",
+      _pp.trade is None and _sv[-1]["status"] == "no_trade" and "did not look right" in _sv[-1]["no_trade"]
+      and _sv[-1]["result"] is None, _sv[-1]["no_trade"])
 
 with open(rec33) as fh_:
     keep33 = [ln for ln in fh_ if Z.Snapshot.from_json(ln).ts.hour < 13]
@@ -4575,16 +4639,26 @@ check("Wed 9 Dec: no expiry - nothing scanned, the next expiry shown (this maste
       zh33.phase == "no_expiry" and not zh33.runs
       and [(x["index"], x["date"]) for x in zh33.state()["next"]] == [("SENSEX", "2026-12-10")])
 
-srv33 = web._Server(("127.0.0.1", 0), web.make_handler(SimpleNamespace(zero_hero=zh33b), None, None))
-_threading.Thread(target=srv33.serve_forever, daemon=True).start()
-b33 = f"http://127.0.0.1:{srv33.server_address[1]}"
+from btst import expiry_web as EW                                 # noqa: E402
+srv33 = EW.serve(zh33b, None, port=0)
+web.EXPIRY_URL = f"http://127.0.0.1:{srv33.server_address[1]}"
+desk33 = web._Server(("127.0.0.1", 0), web.make_handler(SimpleNamespace(), None, None))
+_threading.Thread(target=desk33.serve_forever, daemon=True).start()
+b33 = f"http://127.0.0.1:{desk33.server_address[1]}"
 p33 = _urlreq.urlopen(b33 + "/zerohero").read().decode()
 j33 = _json.loads(_urlreq.urlopen(b33 + "/api/zerohero").read())
+s33 = _json.loads(_urlreq.urlopen(b33 + "/api/zerohero/summary").read())
 h33 = _urlreq.urlopen(b33 + "/").read().decode()
-check("the web: /zerohero is the page, /api/zerohero its state, the desk's page has the ⚡ Zero Hero button",
-      "<title>Zero Hero</title>" in p33 and j33["runs"][0]["index"] == "NIFTY" and 'id="zhbtn"' in h33
-      and 'href="/zerohero"' in h33)
+check("the web: the desk's page passes /zerohero and /api/zerohero to the expiry service; the ⚡ Zero Hero and "
+      "📼 Expiry Data buttons on the desk's page",
+      "<title>Zero Hero</title>" in p33 and j33["runs"][0]["index"] == "NIFTY" and s33["phase"] == zh33b.phase
+      and 'id="zhbtn"' in h33 and 'href="/zerohero"' in h33 and 'id="exbtn"' in h33 and 'href="/expiry"' in h33)
+check("the page: IV / TV columns, delta and implied vol, the paper trade card, its history and a CSV download",
+      ">IV</th>" in p33 and ">TV</th>" in p33 and "Imp. vol" in p33 and "paperCard" in p33
+      and "Paper trade history" in p33 and "downloadCsv" in p33 and "paper" in j33["runs"][0] and "history" in j33)
 srv33.shutdown()
+desk33.shutdown()
+web.EXPIRY_URL = "http://127.0.0.1:9100"
 Z.now_ist = _now33
 _shutil.rmtree(tmp33)
 

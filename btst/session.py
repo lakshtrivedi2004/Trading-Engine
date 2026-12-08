@@ -39,9 +39,13 @@ def _hm(s):
 
 
 class AngelSessions:
-    def __init__(self, login_fn, log=print, now=now_ist, clock=time.time, retry_sec=60.0, min_gap_sec=60.0):
-        """login_fn() -> a logged-in arb.feed.AngelSession (.api, .jwt, .feed_token)."""
+    def __init__(self, login_fn, log=print, now=now_ist, clock=time.time, retry_sec=60.0, min_gap_sec=60.0,
+                 on_login=None):
+        """login_fn() -> a logged-in arb.feed.AngelSession (.api, .jwt, .feed_token).
+        on_login(angel): after each login - the session shared with the expiry service
+        (btst/sharedsession.py); its failure is logged and never fails the login."""
         self.login_fn, self.log, self.now, self.clock = login_fn, log, now, clock
+        self.on_login = on_login
         self.retry_sec, self.min_gap_sec = float(retry_sec), float(min_gap_sec)
         self.lock = threading.RLock()
         self.angel = self.api = None
@@ -69,6 +73,11 @@ class AngelSessions:
         self.logged_in_at = now.isoformat(timespec="seconds")
         self.logins += 1
         self.log(fmt("INFO", "angel", f"Angel login ok ({why}) - the API and the websocket use the new session"))
+        if self.on_login is not None:
+            try:
+                self.on_login(angel)
+            except Exception as e:
+                self.log(fmt("WARN", "angel", f"the session not shared with the expiry service: {e!r}"))
         return angel
 
     def ensure(self):

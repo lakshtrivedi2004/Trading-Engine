@@ -17,6 +17,12 @@ Collections
                    base (the session before's last price), first, high, low,
                    last, the change in points, one price a minute, and every
                    price read (every 3 s) gzipped once the session ends (gz)
+    expiry_days    the expiry-day recorder (btst/expiryrec.py), one document per index per
+                   expiry day: the strikes, the files and their GCS paths, the minute file
+    zero_hero_days the Zero Hero paper trade (btst/zerohero.py), one document per
+                   index per expiry day (_id "NIFTY-2026-12-08"): the strategy, why
+                   the trade was or was not taken, its exits, the result after
+                   charges and the day's figures
 """
 import os
 import sys
@@ -54,6 +60,8 @@ class MongoStore:
         self.days = self.db["btst_days"]
         self.ticks = self.db["btst_ticks"]      # a trade's recorded prices, by job id (btst/recorder.py)
         self.gift = self.db["btst_gift"]        # GIFT Nifty, a document a session (btst/giftrec.py)
+        self.zero_hero = self.db["zero_hero_days"]   # the Zero Hero paper trade, a document an expiry day
+        self.expiry_days = self.db["expiry_days"]    # the expiry-day recorder's days (btst/expiryrec.py)
 
     def ensure_indexes(self):
         from pymongo import ASCENDING, DESCENDING
@@ -67,6 +75,7 @@ class MongoStore:
         self.gift.create_index([("session_id", ASCENDING)], unique=True)
         self.gift.create_index([("start", DESCENDING)])
         self.gift.create_index([("day", ASCENDING)])
+        self.zero_hero.create_index([("date", DESCENDING)])
 
     def ping(self):
         return self.client.admin.command("ping")

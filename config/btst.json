@@ -43,8 +43,6 @@
   "gift_reversal_points": 100,
   "gift_reversal_max_loss_pct": 10,
   "gift_reversal_fresh_sec": 30,
-  "zero_hero": true, "zero_hero_indices": ["NIFTY", "SENSEX"], "zero_hero_interval_sec": 20,
-  "zero_hero_band_pct": 3, "zero_hero_telegram": false, "zero_hero_record": true,
   "target_mult": {"default": 2.0, "SENSEX": 2.0},
   "topup_first_loss_pct": 30.0,
   "topup_first_pct": 50.0,

@@ -2,6 +2,9 @@
 # .angel.env holds the Angel One API key, client id, PIN, TOTP seed and the
 # Telegram bot token. Anyone holding them can trade the account.
 .angel.env
+# the desk's Angel session shared with the expiry service (btst/sharedsession.py)
+.angel_session.json
+.angel_session.json.tmp
 .env
 *.env
 !*.env.example

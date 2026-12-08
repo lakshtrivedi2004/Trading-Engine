@@ -1,0 +1,37 @@
+# The expiry service - Zero Hero and the expiry-day recorder (run_expiry.py), page on 127.0.0.1:9100
+# (reached through the BTST desk's page on 9000: /zerohero, /expiry). Apart from the desk on purpose: it rides
+# on the desk's Angel session (no login of its own) and must never disturb the desk - so it is capped here and
+# is the first the kernel stops if the VM runs short of memory.
+#
+# Install (run these as commands, not part of this file):
+#   cp deployment/trading-expiry.service /etc/systemd/system/trading-expiry.service
+#   systemctl daemon-reload
+#   systemctl enable --now trading-expiry
+#   tail -f /root/dev/Trading-Engine/expiry.log
+
+[Unit]
+Description=Trading-Engine expiry service (Zero Hero + expiry-day recorder, 127.0.0.1:9100)
+After=network-online.target trading-btst.service
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/dev/Trading-Engine
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/dev/Trading-Engine/deployment/run_expiry.sh
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGTERM
+# never at the desk's expense
+Nice=10
+CPUWeight=30
+IOWeight=30
+MemoryHigh=220M
+MemoryMax=360M
+OOMScoreAdjust=900
+
+[Install]
+WantedBy=multi-user.target

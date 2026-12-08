@@ -222,6 +222,7 @@ ANGEL_INDEX = {
     # option segment, spot (REST exchange + token), websocket exchange types (1 NSE_CM, 2 NSE_FO, 3 BSE_CM,
     # 4 BSE_FO) - as in gamma_blast.py and arb/config.py
     "NIFTY": dict(segment="NFO", spot_exch="NSE", spot_token="99926000", ws_spot=1, ws_opt=2),
+    "BANKNIFTY": dict(segment="NFO", spot_exch="NSE", spot_token="99926009", ws_spot=1, ws_opt=2),
     "SENSEX": dict(segment="BFO", spot_exch="BSE", spot_token="99919000", ws_spot=3, ws_opt=4),
 }
 
@@ -278,15 +279,17 @@ class AngelSource:
     index spot and the expiry's strikes within +-band of spot. fetch() reads the socket's memory, so a poll
     costs no API call and no rate limit. The spot moving past 60% of the band subscribes again around the
     new spot. No ticks (socket down, market shut): a REST getMarketData FULL snapshot, at most every 30 s.
-    websocket=False (the BTST desk, btst/zerohero.py: its login, its websocket left alone): REST only, each
-    fetch() one snapshot of the spot and the strikes around it (50 tokens a call).
+    websocket=False (btst/zerohero.py in the expiry service): no socket of its own - each fetch() one
+    snapshot of the spot and the strikes around it: from quotes_fn (the expiry recorder's websocket,
+    btst/expiryrec.py) when it has them, else REST (50 tokens a call). last_src says which.
     Angel has no previous-day OI, so chg_oi stays 0 (no trigger uses it); IV is not given (none uses it)."""
     BATCH = 50                                       # getMarketData: at most 50 tokens a call
     TOKEN_ERRORS = ("AG8001", "AG8002", "AG8003")    # invalid / expired / missing token: log in again
 
     def __init__(self, index: str = "NIFTY", expiry: Optional[str] = None, band: float = 0.03, log=None,
-                 session=None, master=None, websocket: bool = True):
+                 session=None, master=None, websocket: bool = True, quotes_fn=None):
         self.index, self.cfg, self.band, self.ws = index, ANGEL_INDEX[index], band, websocket
+        self.quotes_fn, self.last_src = quotes_fn, None
         self.log = log or (lambda m: print(f"[angel] {m}", file=sys.stderr, flush=True))
         if session is None:
             from arb.config import Credentials
@@ -390,7 +393,17 @@ class AngelSource:
             self.center, self.legs = spot, self._legs_around(spot)
             self.log(f"REST: {self.index} {self.expiry}, spot {spot:,.2f}, {len(self.legs)} options (+-"
                      f"{100 * self.band:g}%), lot {self.lot}")
-        snap = self._rest_snapshot(min_gap=0.0)
+        got = None
+        if self.quotes_fn is not None:
+            try:
+                got = self.quotes_fn([t for _, _, t in self.legs])
+            except Exception as e:
+                self.log(f"websocket quotes not read ({e!r}) - REST")
+        if got:
+            spot, quotes = got
+            snap, self.last_src = angel_snapshot(self.legs, quotes, spot, now_ist(), self.expiry), "websocket"
+        else:
+            snap, self.last_src = self._rest_snapshot(min_gap=0.0), "REST"
         if abs(snap.spot / self.center - 1) > 0.6 * self.band:       # the next look reads the new strikes
             self.log(f"spot {snap.spot:,.0f} left the band around {self.center:,.0f} - strikes picked again")
             self.center, self.legs = snap.spot, self._legs_around(snap.spot)
