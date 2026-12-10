@@ -136,7 +136,87 @@ def set_principal(strategy, amount, save=None, notify=None, log=print):
         return {"ok": True, "principal": v, "was": was, "trade_amount": per, "cap": round(cap, 2), "note": note}
 
 
+def open_positions(strategy):
+    """What the desk itself holds now, for the page's Exit dialog: the open BTST and every open expiry hedge
+    of this mode (owner, 10 Dec 2026). Only the desk's own quantities - a trade made in the Angel app is not
+    the desk's: it is never listed and never sold (every exit sells at most the desk's quantity)."""
+    out = []
+    mode = strategy.broker.mode
+    j = strategy.store.open_job()
+    if j and j.get("status") == "open" and j.get("position"):
+        p, c = j["position"], j["contract"]
+        sold = int((j.get("exit_sold") or {}).get("qty") or 0)
+        out.append({"kind": "btst", "job_id": j["job_id"], "mode": j.get("mode"), "symbol": c["symbol"],
+                    "side": c.get("side"), "qty": int(p["qty"]) - sold, "avg_price": p.get("avg_price"),
+                    "ltp": j.get("last_ltp"), "target_price": j.get("target_price")})
+    try:
+        hedges = strategy.store.hedge_jobs()
+    except Exception:
+        hedges = []
+    for x in hedges:
+        h = x.get("hedge") or {}
+        if h.get("status") != "open" or h.get("mode") != mode or not h.get("contract") or not h.get("position"):
+            continue
+        sold = int((h.get("exit_sold") or {}).get("qty") or 0)
+        out.append({"kind": "hedge", "job_id": x["job_id"], "mode": h.get("mode"), "symbol": h["contract"]["symbol"],
+                    "side": h.get("side"), "qty": int(h["position"]["qty"]) - sold,
+                    "avg_price": h["position"].get("avg_price"), "ltp": h.get("last_ltp"),
+                    "target_price": h.get("target_price")})
+    return out
+
+
+def exit_hedge(strategy, job_id, log=print):
+    """Sell one open expiry hedge at market now - its target cancelled first (never two sells), and only the
+    hedge's own quantity (what the account holds beyond it is not the desk's and stays)."""
+    with strategy.lock:
+        job = strategy.store.get_job(job_id) if job_id else None
+        h = (job or {}).get("hedge") or {}
+        if not job or h.get("status") != "open" or not h.get("contract"):
+            return {"ok": False, "kind": "hedge", "error": f"no open expiry hedge on {job_id}"}
+        sym, q = h["contract"]["symbol"], int(h["position"]["qty"])
+        if h.get("mode") != strategy.broker.mode:
+            return {"ok": False, "kind": "hedge", "symbol": sym,
+                    "error": f"the hedge is a {h.get('mode')} one - switch to {str(h.get('mode')).upper()} to sell it"}
+        if not strategy._market_open(strategy.now()):
+            log(fmt("WARN", "exit", f"exit of the hedge {sym} asked from the page refused - the market is shut"))
+            return {"ok": False, "kind": "hedge", "symbol": sym,
+                    "error": f"the market is closed - {sym} can only be sold in market hours "
+                             f"({strategy.c('market_open', '09:15')} - {strategy.c('market_close', '15:45')})"}
+        log(fmt("TRADE", "exit", f"exit of the expiry hedge asked from the page: {sym} x{q} ({h.get('mode')}) - "
+                                 f"its target cancelled first, then the hedge's own quantity sold at market"))
+        closed = strategy.hedge_exit_now(job, "manual_exit")
+        h2 = (strategy.store.get_job(job_id) or {}).get("hedge") or {}
+        r = h2.get("result") or {}
+        if not closed:
+            return {"ok": False, "kind": "hedge", "symbol": sym,
+                    "error": f"the market sell of the hedge {sym} did not complete - see the log and the Angel app"}
+        return {"ok": True, "kind": "hedge", "symbol": sym, "qty": r.get("qty"), "exit_price": r.get("exit_price"),
+                "exit_reason": r.get("exit_reason"), "net_pnl": r.get("net_pnl"), "pnl_pct": r.get("pnl_pct")}
+
+
+def exit_all(strategy, log=print):
+    """Every position the desk holds (the BTST, CE or PE, and its hedge on the other side), each sold on its
+    own; one that fails does not stop the others. Trades made in the Angel app are never touched."""
+    items = open_positions(strategy)
+    if not items:
+        return {"ok": False, "error": "the desk holds nothing open", "results": []}
+    if not strategy._market_open(strategy.now()):
+        return {"ok": False, "error": f"the market is closed - exits only in market hours "
+                                      f"({strategy.c('market_open', '09:15')} - {strategy.c('market_close', '15:45')})",
+                "results": []}
+    log(fmt("TRADE", "exit", "exit ALL asked from the page: " + ", ".join(
+        f"{i['kind']} {i['symbol']} x{i['qty']}" for i in items) + " - the desk's own quantities only"))
+    results = []
+    for i in items:
+        r = exit_trade(strategy, log=log) if i["kind"] == "btst" else exit_hedge(strategy, i["job_id"], log=log)
+        results.append(dict(r, kind=i["kind"], job_id=i["job_id"], symbol=r.get("symbol") or i["symbol"]))
+    bad = [r for r in results if not r.get("ok")]
+    return {"ok": not bad, "results": results,
+            "error": "; ".join(f"{r['symbol']}: {r.get('error')}" for r in bad) if bad else None}
+
+
 def exit_trade(strategy, log=print):
+    """Sell the open BTST at market now - its target cancelled first; only the job's own quantity."""
     with strategy.lock:                         # never while step() is managing the same trade
         job = strategy.store.open_job()
         if not job or job.get("status") != "open":
@@ -148,7 +228,7 @@ def exit_trade(strategy, log=print):
             return {"ok": False, "error": f"the market is closed - {sym} can only be sold in market hours "
                                           f"({strategy.c('market_open', '09:15')} - {strategy.c('market_close', '15:45')})"}
         log(fmt("TRADE", "exit", f"exit asked from the page: {sym} x{q} ({job.get('mode')}) - the target "
-                                 f"cancelled first, then sold at market"))
+                                 f"cancelled first, then the job's own quantity sold at market"))
         gone = strategy._cancel_resting(job, "exit asked from the page")
         if gone == "unsure":
             return {"ok": False, "error": f"the target did not confirm cancelled - nothing sold (never two sells "
@@ -162,5 +242,5 @@ def exit_trade(strategy, log=print):
                 return {"ok": False, "error": f"the market sell of {sym} did not complete - see the log and the "
                                               f"Angel app"}
         r = (strategy.store.get_job(jid) or {}).get("result") or {}
-        return {"ok": True, "symbol": sym, "qty": r.get("qty"), "exit_price": r.get("exit_price"),
+        return {"ok": True, "kind": "btst", "symbol": sym, "qty": r.get("qty"), "exit_price": r.get("exit_price"),
                 "exit_reason": r.get("exit_reason"), "net_pnl": r.get("net_pnl"), "pnl_pct": r.get("pnl_pct")}

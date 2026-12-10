@@ -16,8 +16,11 @@
                        open live trade at market first; an open paper trade is parked
     POST /api/principal?amount=RS   set the principal (btst/modes.py): each new trade
                        invests trade_pct (10%) of it; an open trade keeps its size
-    POST /api/exit     sell the open trade at market now (btst/modes.py): its target
-                       cancelled first; market hours only
+    POST /api/exit?what=btst|hedge|all[&job=ID]   sell at market now (btst/modes.py): the open
+                       BTST, one expiry hedge, or every position the desk holds - each its target
+                       cancelled first, each only the desk's own quantity (a trade made in the
+                       Angel app is never sold); market hours only
+    GET  /api/positions  what the desk holds now (the Exit dialog)
     GET  /zerohero, /expiry, /api/zerohero..., /api/expiry...   passed to the expiry
                        service (run_expiry.py, 127.0.0.1:9100 - Zero Hero and the expiry-day
                        recorder, a process of its own so nothing there can touch the desk);
@@ -115,6 +118,12 @@ PAGE = r"""<!DOCTYPE html>
   .chartbox .legend{font-size:11px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap;margin-bottom:4px}
   .chartbox .readout{font-size:12px;min-height:18px;color:var(--ink)}
   .chartbox text{font:10px -apple-system,"Segoe UI",Roboto,sans-serif;fill:var(--dim)}
+  .modal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.45);display:flex;align-items:flex-start;justify-content:center;padding:60px 16px 16px;overflow:auto}
+  .modal[hidden]{display:none}
+  .modal .box2{background:var(--surface);color:var(--ink);border:1px solid var(--rule);max-width:760px;width:100%;padding:16px 18px;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+  .modal h3{margin:0 0 4px;font-size:18px;font-family:Georgia,serif;font-weight:400}
+  .modal table td{vertical-align:middle} .modal .res{font-size:12px;white-space:normal}
+  .modal .foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
   .zdot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--up);vertical-align:middle;margin-left:4px}
   .gift{margin:8px 0 0;padding:7px 10px;background:var(--surface);border:1px solid var(--hair);font-size:13px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
   .gift .k{color:var(--dim)} .gift .big{font-size:18px;font-weight:600} .gift .n{color:var(--dim);font-size:12px}
@@ -141,6 +150,16 @@ PAGE = r"""<!DOCTYPE html>
       <button class="btn" id="themeBtn" onclick="toggleTheme()" title="Dark / light">🌙</button></div>
   </div>
   <button class="btn fab" id="fab" onclick="goHome()" title="close History, back to the top" hidden>🏠 Home</button>
+  <div class="modal" id="exitModal" hidden onclick="if (event.target === this) closeExit()">
+    <div class="box2" role="dialog" aria-modal="true" aria-labelledby="exitTitle">
+      <h3 id="exitTitle">Exit trades</h3>
+      <p class="sub">Each is sold at market on its own: its target cancelled first (if that does not confirm, nothing is sold), then
+      <b>only the desk's own quantity</b>. Anything you bought yourself in the Angel app - even the same option - is not the desk's and stays.</p>
+      <div class="tbl" id="exitList"><p class="empty">Loading…</p></div>
+      <div class="foot"><span class="sub" id="exitNote"></span>
+        <span><button class="btn" onclick="closeExit()">Close</button> <button class="btn danger" id="exitAllBtn" onclick="exitAll()">Exit all</button></span></div>
+    </div>
+  </div>
   <div class="chips" id="chips"><span class="chip">connecting…</span></div>
   <div id="giftlive"></div>
   <p class="sub" id="sub"></p>
@@ -239,21 +258,68 @@ async function switchMode(to){
   alert(r.ok ? `BTST is now ${r.mode.toUpperCase()}` + (r.note ? `\n\n${r.note}` : "") : "Not switched: " + r.error);
   tick();
 }
+// Exit: a dialog with each position the desk holds (the BTST, its expiry hedge), an Exit for each and Exit all
+// (owner, 10 Dec 2026) - only the desk's own quantities; a trade made in the Angel app is never listed or sold
+let EXITLIST = [], EXITRES = {};
 async function exitTrade(){
-  const d = LAST || {}, j = d.open_job;
-  if (!j || j.status !== "open"){ alert("No trade is open."); return; }
-  const c = j.contract || {}, p = j.position || {}, r = (d.days || []).find(x => x.job_id === j.job_id) || {};
-  if (d.market !== "open"){ alert(`The market is closed - ${c.symbol} can only be sold ${(d.rules || {}).market_open}–${(d.rules || {}).market_close}.`); return; }
-  if (!confirm(`Exit ${c.symbol} x${p.qty} now${j.mode === "live" ? " - a LIVE trade, real orders" : " (paper)"}?\n\n`
-      + `1. The target ${n2(j.target_price)} is cancelled (if it does not confirm, nothing is sold).\n`
-      + `2. What the account holds is sold at market.\n\nP&L now: ${rs(r.live_pnl)} (${pc(r.live_pct)}).`)) return;
-  EXITING = true; drawHead(d);
-  const res = await (await fetch("/api/exit", {method: "POST"})).json().catch(e => ({ok: false, error: String(e)}));
+  EXITRES = {};
+  document.getElementById("exitModal").hidden = false;
+  await loadExitList();
+}
+function closeExit(){ document.getElementById("exitModal").hidden = true; tick(); }
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !document.getElementById("exitModal").hidden) closeExit(); });
+async function loadExitList(){
+  try{ EXITLIST = await (await fetch("/api/positions")).json(); }catch(e){ EXITLIST = {error: String(e)}; }
+  drawExitList();
+}
+const posKey = p => p.kind + ":" + p.job_id;
+function drawExitList(){
+  const d = LAST || {}, R = d.rules || {}, open = d.market === "open", el = document.getElementById("exitList");
+  if (!Array.isArray(EXITLIST)){ el.innerHTML = `<p class="empty">Could not read the positions: ${esc((EXITLIST || {}).error)}</p>`; return; }
+  const live = EXITLIST.filter(p => !(EXITRES[posKey(p)] || {}).ok);
+  document.getElementById("exitNote").textContent = !open ? `The market is closed - exits only ${R.market_open || "09:15"}–${R.market_close || "15:45"}.`
+    : (d.mode === "live" ? "LIVE - real orders." : "Paper - simulated fills.");
+  const ab = document.getElementById("exitAllBtn");
+  ab.disabled = !open || EXITING || live.length < 1;
+  ab.textContent = EXITING ? "Exiting…" : `Exit all (${live.length})`;
+  if (!EXITLIST.length && !Object.keys(EXITRES).length){ el.innerHTML = `<p class="empty">The desk holds nothing open.</p>`; return; }
+  const rows = EXITLIST.map(p => { const k = posKey(p), r = EXITRES[k];
+    const pnl = num(p.ltp) && num(p.avg_price) ? (p.ltp - p.avg_price) * p.qty : null;
+    const res = r ? (r.ok ? `<span class="up">sold ${r.qty ? n0(r.qty) + " @ " + n2(r.exit_price) : "- nothing left at the broker"} · net ${rs(r.net_pnl)}</span>`
+                          : `<span class="down">not sold: ${esc(r.error)}</span>`) : "";
+    return `<tr><td class="l"><span class="chip ${p.side === "CE" ? "ce" : "pe"}">${esc(p.side || "")}</span> <b>${esc(p.symbol)}</b>
+        <span class="n">${p.kind === "btst" ? "BTST" : "expiry hedge"} · ${esc(p.job_id)}</span></td>
+      <td>${n0(p.qty)} @ ${n2(p.avg_price)}<span class="n">target ${n2(p.target_price)}</span></td>
+      <td>${n2(p.ltp)}<span class="n ${cls(pnl)}">${rs(pnl)}</span></td>
+      <td class="l res">${res || `<button class="btn danger" ${!open || EXITING ? "disabled" : ""} onclick="exitOne('${esc(p.kind)}','${esc(p.job_id)}')">Exit</button>`}</td></tr>`; }).join("");
+  el.innerHTML = `<table><tr><th>Trade</th><th>Desk's qty</th><th>LTP · P&amp;L</th><th></th></tr>${rows}</table>`;
+}
+async function postExit(what, job){
+  const u = `/api/exit?what=${encodeURIComponent(what)}` + (job ? `&job=${encodeURIComponent(job)}` : "");
+  return await (await fetch(u, {method: "POST"})).json().catch(e => ({ok: false, error: String(e)}));
+}
+async function exitOne(kind, job){
+  const p = EXITLIST.find(x => x.kind === kind && x.job_id === job); if (!p) return;
+  const d = LAST || {};
+  if (!confirm(`Sell ${p.symbol} x${n0(p.qty)} at market now${d.mode === "live" ? " - LIVE, real orders" : " (paper)"}?\n\n`
+      + `Its target ${n2(p.target_price)} is cancelled first; only the desk's ${n0(p.qty)} are sold.`)) return;
+  EXITING = true; drawExitList(); drawHead(d);
+  const r = await postExit(kind, job);
+  EXITING = false; EXITRES[posKey(p)] = r;
+  await loadExitList(); tick();
+}
+async function exitAll(){
+  const d = LAST || {}, live = EXITLIST.filter(p => !(EXITRES[posKey(p)] || {}).ok);
+  if (!live.length) return;
+  if (!confirm(`Sell ALL ${live.length} at market now${d.mode === "live" ? " - LIVE, real orders" : " (paper)"}?\n\n`
+      + live.map(p => `• ${p.symbol} x${n0(p.qty)} (${p.kind === "btst" ? "BTST" : "expiry hedge"})`).join("\n")
+      + `\n\nOnly the desk's own quantities - trades you made in the Angel app stay.`)) return;
+  EXITING = true; drawExitList(); drawHead(d);
+  const res = await postExit("all");
   EXITING = false;
-  alert(res.ok ? `Exited ${res.symbol}: ${res.qty ? `sold ${n0(res.qty)} @ ${n2(res.exit_price)}` : "nothing left at the broker"}`
-      + ` · net ${rs(res.net_pnl)} (${pc(res.pnl_pct)})` + (res.exit_reason && res.exit_reason !== "manual_exit" ? `\n\n${EXIT[res.exit_reason] || res.exit_reason}` : "")
-    : "Not exited: " + res.error);
-  tick();
+  (res.results || []).forEach(r => { EXITRES[r.kind + ":" + r.job_id] = r; });
+  if (!(res.results || []).length && res.error) alert("Not exited: " + res.error);
+  await loadExitList(); tick();
 }
 function toggle(id){ OPEN_ROWS.has(id) ? OPEN_ROWS.delete(id) : OPEN_ROWS.add(id); if (LAST) drawTrades(LAST); }
 
@@ -288,11 +354,12 @@ function drawHead(d){
   const tip = live ? (liveTrade ? "a live trade is open: you will be asked to sell it at market first, or cancel" : "back to paper trading")
     : (d.open_job ? "real orders with real money; the open paper trade is saved (parked) and resumes on PAPER" : "real orders with real money");
   const ej = d.open_job && d.open_job.status === "open" ? d.open_job : null;
+  const nOpen = (ej ? 1 : 0) + (d.hedges || []).filter(x => x.status === "open" && x.mode === d.mode).length;
   document.getElementById("ctl").innerHTML =
     `<button class="btn ${off ? "on" : "danger"}" ${TOGGLING ? "disabled" : ""} onclick="toggleDesk()"
        title="${off ? "turn the desk back ON: signals read, the open trade managed" : "pause the whole desk: no signal read or traded, the open trade left as it is"}">${TOGGLING ? "…" : off ? "▶ Turn desk ON" : "⏸ Turn desk OFF"}</button>`
-    + `<button class="btn danger" ${!ej || EXITING || BUSY ? "disabled" : ""} onclick="exitTrade()"
-       title="${esc(ej ? `cancel the target, then sell ${(ej.contract || {}).symbol} x${(ej.position || {}).qty} at market` : "no trade open")}">${EXITING ? "Exiting…" : "Exit trade"}</button>`
+    + `<button class="btn danger" ${!nOpen || EXITING || BUSY ? "disabled" : ""} onclick="exitTrade()"
+       title="${esc(nOpen ? "pick what to sell: each trade, or all - only the desk's own quantities" : "no trade open")}">${EXITING ? "Exiting…" : nOpen > 1 ? `Exit trades (${nOpen})` : "Exit trade"}</button>`
     + `<button class="btn ${live ? "" : "danger"}" ${BUSY ? "disabled" : ""} title="${esc(tip)}"
        onclick="switchMode('${live ? "paper" : "live"}')">${BUSY ? "Switching…" : "Switch to " + (live ? "PAPER" : "LIVE")}</button>`;
   document.getElementById("logbtn").innerHTML = "View logs" + (lp ? ` <span class="warn">(${lp})</span>` : "");
@@ -1104,7 +1171,8 @@ def expiry_proxy(path, base=None, timeout=8.0):
         return DOWN_PAGE, "text/html; charset=utf-8", 503
 
 
-def make_handler(strategy, store, switch_mode, book=None, set_principal=None, exit_now=None, set_enabled=None):
+def make_handler(strategy, store, switch_mode, book=None, set_principal=None, exit_now=None, set_enabled=None,
+                 positions=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -1139,6 +1207,8 @@ def make_handler(strategy, store, switch_mode, book=None, set_principal=None, ex
                     self._send(json.dumps(strategy.chart(jid), default=str))
                 elif path == "/logs":
                     self._send(LOGS_PAGE, "text/html; charset=utf-8")
+                elif path == "/api/positions":
+                    self._send(json.dumps(positions() if positions is not None else [], default=str))
                 elif path.startswith(EXPIRY_PATHS):
                     self._send(*expiry_proxy(self.path))
                 elif path == "/api/logs":
@@ -1165,7 +1235,14 @@ def make_handler(strategy, store, switch_mode, book=None, set_principal=None, ex
                     amount = (parse_qs(u.query).get("amount") or [""])[0]
                     self._send(json.dumps(set_principal(amount), default=str))
                 elif u.path == "/api/exit" and exit_now is not None:
-                    self._send(json.dumps(exit_now(), default=str))
+                    q = parse_qs(u.query)
+                    what = (q.get("what") or ["btst"])[0]
+                    if what not in ("btst", "hedge", "all"):
+                        self._send(json.dumps({"ok": False, "error": "what=btst, hedge or all"}), code=400)
+                    elif what == "btst":
+                        self._send(json.dumps(exit_now(), default=str))
+                    else:
+                        self._send(json.dumps(exit_now(what=what, job_id=(q.get("job") or [None])[0]), default=str))
                 elif u.path == "/api/enabled" and set_enabled is not None:
                     on = (parse_qs(u.query).get("on") or [""])[0].lower()
                     if on not in ("1", "0", "true", "false", "on", "off"):
@@ -1199,9 +1276,9 @@ class _Server(ThreadingHTTPServer):
 
 
 def serve(strategy, store, switch_mode, port=9000, host="0.0.0.0", book=None, set_principal=None, exit_now=None,
-          set_enabled=None):
+          set_enabled=None, positions=None):
     httpd = _Server((host, int(port)), make_handler(strategy, store, switch_mode, book, set_principal, exit_now,
-                                                    set_enabled))
+                                                    set_enabled, positions))
     httpd.book = book
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, name="btst-web", daemon=True).start()

@@ -259,13 +259,20 @@ def main():
             log(f"{ENABLED_FILE} not saved ({e!r}) - the switch holds until a restart", "ERROR", "desk")
         return strategy.set_enabled(on, by="the page")
 
-    def exit_now():
-        log("exit of the open trade asked from the page", area="exit")
+    def exit_now(what="btst", job_id=None):
+        log(f"exit asked from the page: {what}" + (f" {job_id}" if job_id else ""), area="exit")
+        if what == "all":
+            return modes.exit_all(strategy, log=BOOK.log)
+        if what == "hedge":
+            return modes.exit_hedge(strategy, job_id, log=BOOK.log)
         return modes.exit_trade(strategy, log=BOOK.log)
+
+    def positions():
+        return modes.open_positions(strategy)
 
     port = args.port or int(cfg.get("port", 9000))
     web.serve(strategy, store, switch_mode, port=port, book=BOOK, set_principal=set_principal, exit_now=exit_now,
-              set_enabled=set_enabled)
+              set_enabled=set_enabled, positions=positions)
     log(f"BTST desk {mode.upper()} | page http://0.0.0.0:{port} (logs /logs) | "
         f"scan {cfg.get('scan_start')}-{cfg.get('scan_end')} | model {cfg.get('ai_model') if llm else 'none'}",
         area="start")

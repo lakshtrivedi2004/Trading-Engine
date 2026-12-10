@@ -1906,7 +1906,7 @@ homeX = urllib.request.urlopen(baseX + "/", timeout=10).read().decode()
 httpX.shutdown()
 check("paper, the next day: POST /api/exit sells at the price (130), closed manual_exit; the page has the Exit trade button",
       rW["ok"] and rW["exit_reason"] == "manual_exit" and rW["exit_price"] == 130.0 and not stW.open_job()
-      and "Exit trade" in homeX and "exitTrade()" in homeX and 'fetch("/api/exit"' in homeX, str(rW))
+      and "Exit trade" in homeX and "exitTrade()" in homeX and "/api/exit?what=" in homeX, str(rW))
 
 section("12. GIFT Nifty (information only)")
 from btst import gift as G                                       # noqa: E402
@@ -4709,6 +4709,91 @@ check("rmsLimit unreadable / refused: Rs 0 - not traded, as before",
 import run_bot as _rb                                              # noqa: E402
 check("trading-engine-dev's own live_funds untouched (the smaller of availablecash and net)",
       _rb.live_funds(_RmsApi({"status": True, "data": RMS_8DEC}))[0] == 5751.72)
+
+
+section("35. Exit from the page: each position the desk holds (the BTST and its expiry hedge) or all of them - only "
+        "the desk's own quantities, never a trade made in the Angel app (owner, 10 Dec 2026)")
+s35, st35, b35, lg35, _ = h_entry(3501)
+at(2026, 10, 26, 15, 25)
+j35 = st35.open_job()
+h35 = (j35 or {}).get("hedge") or {}
+pos35 = MODES.open_positions(s35)
+check("the dialog's list: the BTST and its hedge on the other side, each with the desk's quantity",
+      j35 and h35.get("status") == "open" and [(p["kind"], p["side"]) for p in pos35] == [("btst", j35["contract"]["side"]),
+                                                                                          ("hedge", h35["side"])]
+      and pos35[0]["qty"] == int(j35["position"]["qty"]) and pos35[1]["qty"] == int(h35["position"]["qty"]), str(pos35))
+btsym, hsym = j35["contract"]["symbol"], h35["contract"]["symbol"]
+b35.pos[btsym] = b35.pos.get(btsym, 0) + 100            # the owner bought 100 more of the same CE in the Angel app
+b35.pos["NIFTY27OCT2623900CE"] = 50                      # ... and another option of his own
+hq35 = int(h35["position"]["qty"])
+r35 = MODES.exit_hedge(s35, j35["job_id"], log=lg35.append)
+j35b = st35.get_job(j35["job_id"])
+check("Exit on the hedge alone: the hedge sold (its own quantity), closed manual_exit - the BTST still open",
+      r35["ok"] and r35["kind"] == "hedge" and r35["qty"] == hq35 and j35b["hedge"]["status"] == "closed"
+      and j35b["hedge"]["result"]["exit_reason"] == "manual_exit" and j35b["status"] == "open"
+      and b35.pos.get(hsym, 0) == 0, str(r35))
+check("...a second Exit on it: nothing open there", not MODES.exit_hedge(s35, j35["job_id"], log=lg35.append)["ok"])
+bq35 = int(j35["position"]["qty"])
+ra35 = MODES.exit_all(s35, log=lg35.append)
+check("Exit all: what is left (the BTST) sold - only the desk's quantity; the 100 bought in the app and the other "
+      "option stay", ra35["ok"] and [r["kind"] for r in ra35["results"]] == ["btst"] and ra35["results"][0]["qty"] == bq35
+      and st35.get_job(j35["job_id"])["status"] == "closed" and b35.pos.get(btsym) == 100
+      and b35.pos.get("NIFTY27OCT2623900CE") == 50, str(ra35)[:300])
+check("...then nothing is the desk's: the list is empty, Exit all says so",
+      MODES.open_positions(s35) == [] and not MODES.exit_all(s35, log=lg35.append)["ok"])
+
+s35, st35, b35, lg35, _ = h_entry(3502)
+at(2026, 10, 26, 15, 25)
+j35 = st35.open_job()
+b35.pos[j35["hedge"]["contract"]["symbol"]] += 40         # 40 more of the hedge's own option, bought in the app
+ra35 = MODES.exit_all(s35, log=lg35.append)
+j35b = st35.get_job(j35["job_id"])
+check("Exit all with both open: the BTST (CE) and the hedge (PE) each sold, both closed manual_exit; the 40 of the "
+      "hedge's option bought in the app stay",
+      ra35["ok"] and sorted(r["kind"] for r in ra35["results"]) == ["btst", "hedge"] and j35b["status"] == "closed"
+      and j35b["hedge"]["status"] == "closed" and j35b["result"]["exit_reason"] == "manual_exit"
+      and j35b["hedge"]["result"]["exit_reason"] == "manual_exit"
+      and b35.pos.get(j35["hedge"]["contract"]["symbol"]) == 40 and b35.pos.get(j35["contract"]["symbol"]) == 0,
+      str(ra35)[:300])
+check("...logged as ALL from the page, with the desk's own quantities", any("exit ALL asked from the page" in x
+                                                                             for x in lg35))
+
+s35, st35, b35, lg35, _ = h_entry(3503)
+at(2026, 10, 26, 15, 50)
+ra35 = MODES.exit_all(s35, log=lg35.append)
+check("the market shut: Exit all refused, both still open", not ra35["ok"] and "market is closed" in ra35["error"]
+      and st35.open_job() and st35.open_job()["hedge"]["status"] == "open")
+at(2026, 10, 26, 15, 25)
+h35 = st35.open_job()["hedge"]
+s35.broker.mode = "live"
+check("a hedge of the other mode (paper while LIVE): not sold from here",
+      not MODES.exit_hedge(s35, st35.open_job()["job_id"], log=lg35.append)["ok"])
+s35.broker.mode = "paper"
+web35 = web.serve(s35, st35, lambda to, exit_trade=False: {}, port=0, host="127.0.0.1",
+                  exit_now=lambda what="btst", job_id=None: (MODES.exit_all(s35, log=lg35.append) if what == "all" else
+                                                             MODES.exit_hedge(s35, job_id, log=lg35.append) if what == "hedge"
+                                                             else MODES.exit_trade(s35, log=lg35.append)),
+                  positions=lambda: MODES.open_positions(s35))
+b35u = f"http://127.0.0.1:{web35.server_address[1]}"
+pl35 = _json.loads(urllib.request.urlopen(b35u + "/api/positions", timeout=10).read())
+jid35 = st35.open_job()["job_id"]
+rh35 = _json.loads(urllib.request.urlopen(urllib.request.Request(b35u + f"/api/exit?what=hedge&job={jid35}",
+                                                                method="POST"), timeout=10).read())
+ra35 = _json.loads(urllib.request.urlopen(urllib.request.Request(b35u + "/api/exit?what=all", method="POST"),
+                                         timeout=10).read())
+try:
+    urllib.request.urlopen(urllib.request.Request(b35u + "/api/exit?what=everything", method="POST"), timeout=10)
+    bad35 = None
+except urllib.error.HTTPError as e:
+    bad35 = e.code
+home35 = urllib.request.urlopen(b35u + "/", timeout=10).read().decode()
+web35.shutdown()
+check("the page: GET /api/positions (2), POST /api/exit?what=hedge&job=, then ?what=all (the BTST); a bad what: 400",
+      len(pl35) == 2 and rh35["ok"] and rh35["kind"] == "hedge" and ra35["ok"]
+      and [r["kind"] for r in ra35["results"]] == ["btst"] and bad35 == 400 and not st35.open_job(), str(ra35)[:200])
+check("the page: the Exit dialog - a row and an Exit for each, Exit all, the note that app trades stay",
+      'id="exitModal"' in home35 and "exitOne(" in home35 and "exitAll()" in home35 and "/api/positions" in home35
+      and "Angel app" in home35 and "Exit trades (" in home35)
 
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)
