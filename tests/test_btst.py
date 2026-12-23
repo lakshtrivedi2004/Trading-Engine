@@ -4350,10 +4350,11 @@ check("the page shows the 25% cut", web.state(s31, st31)["rules"]["target_cut_pc
 section("32. GIFT Nifty turning against the trade: from 09:35, 100+ points against since its 09:11 price - sold "
         "at market if in profit or down less than 10% (owner, 7 Dec 2026)")
 G32 = {k: _shipped[k] for k in ("gift_reversal_enabled", "gift_reversal_from", "gift_reversal_points",
-                                "gift_reversal_max_loss_pct", "gift_reversal_fresh_sec")}
-check("config/btst.json and the code's defaults: on, from 09:35, 100 points, -10%, GIFT fresh within 30 s",
+                                "gift_reversal_max_loss_pct", "gift_reversal_fresh_sec", "gift_reversal_recover_pct")}
+check("config/btst.json and the code's defaults: on, from 09:35, 100 points, -10%, GIFT fresh within 30 s; held: "
+      "sold once better than -5% (owner, 23 Dec 2026)",
       G32 == {"gift_reversal_enabled": True, "gift_reversal_from": "09:35", "gift_reversal_points": 100,
-              "gift_reversal_max_loss_pct": 10, "gift_reversal_fresh_sec": 30}
+              "gift_reversal_max_loss_pct": 10, "gift_reversal_fresh_sec": 30, "gift_reversal_recover_pct": 5}
       and all(_strat.RULE_DEFAULTS[k] == v for k, v in G32.items()), str(G32))
 
 
@@ -4407,12 +4408,22 @@ j_ = st_.get_job(id_)
 check("GIFT 150 down, the trade -12% then -13%: held - said once, the rules go on",
       j_["status"] == "open" and (j_.get("gift_reversal") or {}).get("action") == "held"
       and sum("held, the rules go on" in x for x in sent_) == 1, str(j_.get("gift_reversal"))[:200])
+check("...the message says it is sold once better than -5%", any("better than -5%" in x for x in sent_))
 gift32(s_, 25850.0, 9, 45)
 px26(9, 45, 91.0, s_)
 j_ = st_.get_job(id_)
-check("...09:45, back to -9% with GIFT still 150 down: sold at market (91)",
-      j_["status"] == "closed" and j_["result"]["exit_reason"] == "gift_reversal" and j_["result"]["exit_price"] == 91.0,
-      str(j_.get("result"))[:200])
+check("...09:45, back to -9% with GIFT still 150 down: held - better than -10% is not enough once held (-5% now; "
+      "owner, 23 Dec 2026)", j_["status"] == "open" and j_["gift_reversal"]["action"] == "held",
+      str(j_.get("gift_reversal"))[:200])
+gift32(s_, 25850.0, 9, 48)
+px26(9, 48, 95.0, s_)
+check("...09:48, -5.0% exactly: still held", st_.get_job(id_)["status"] == "open")
+gift32(s_, 25850.0, 9, 50)
+px26(9, 50, 96.0, s_)
+j_ = st_.get_job(id_)
+check("...09:50, back to -4% with GIFT still 150 down: sold at market (96)",
+      j_["status"] == "closed" and j_["result"]["exit_reason"] == "gift_reversal" and j_["result"]["exit_price"] == 96.0
+      and any("better than -5%, held since it was -10% or worse" in x for x in sent_), str(j_.get("result"))[:200])
 
 s_, st_, id_, sent_ = day32(102, 100.0)
 gift32(s_, 25850.0, 9, 40)
@@ -4794,6 +4805,181 @@ check("the page: GET /api/positions (2), POST /api/exit?what=hedge&job=, then ?w
 check("the page: the Exit dialog - a row and an Exit for each, Exit all, the note that app trades stay",
       'id="exitModal"' in home35 and "exitOne(" in home35 and "exitAll()" in home35 and "/api/positions" in home35
       and "Angel app" in home35 and "Exit trades (" in home35)
+
+section("36. Down more than 6% on the entry day: sold, the other side bought - target 2 x its price, no top-up, "
+        "never again; too late: kept, the usual rules (owner, 23 Dec 2026)")
+check("config/btst.json: the flip on, more than 6%, not started in the last 60 s before the close, looked at again "
+      "every 10 s", _shipped24.get("flip_enabled") is True and _shipped24.get("flip_loss_pct") == 6.0
+      and _shipped24.get("flip_stop_before_close_sec") == 60 and _shipped24.get("flip_retry_sec") == 10)
+
+# NIFTY 27 Oct PEs 22,400 - 22,700 (the 22,800 PE is MASTER's token "4"), one 3 Nov PE (another expiry: never picked)
+FMASTER = ([_opt("NIFTY", k, "PE", "27OCT2026", f"FP{k}") for k in range(22400, 22800, 100)]
+           + [_opt("NIFTY", 22600, "PE", "03NOV2026", "FPX")])
+FQ = {}
+FQ_DAY = {"99926000": 22700.0, "FP22400": 30.0, "FP22500": 60.0, "FP22600": 98.0, "FP22700": 140.0, "FPX": 150.0}
+
+
+def fdesk(cfg=None, funds=1e9):
+    store = MongoStore(client=_Client(), db_name="f")
+    price = lambda c: FQ.get(str(c["token"])) if str(c["token"]).startswith("FP") else PRICE["ltp"]
+    br = PaperBtstBroker(price, funds=funds, log=lambda *_: None, today=lambda: CLOCK["t"].date())
+    conf = {"lots": 2, "scan_start": "15:15", "scan_end": "15:30", "exit_at": "15:30", "target_mult": {"default": 2.0},
+            "markers": ["BTST", "Disclaimer"], "ai_fallback_regex": True, "ltp_poll_sec": 0, "trail_modify_gap_sec": 0,
+            "order_poll_sec": 0, "gift_target_enabled": False, "gift_enabled": False, "hedge_enabled": False,
+            "topup_tolerance_pct": 10, "limit_topup_loss_pct": 53, "flip_retry_sec": 0}
+    conf.update(cfg or {})
+    lg, sent_ = [], []
+    q = lambda cs: {str(c["token"]): FQ[str(c["token"])] for c in cs if str(c["token"]) in FQ}
+    s_ = BtstStrategy(conf, store, br, lambda: MASTER + FMASTER, Model(GOOD), "test_channel", log=lg.append,
+                      now=lambda: CLOCK["t"], notifier=SimpleNamespace(send=sent_.append),
+                      cost_model=CostModel.load(), quotes=q)
+    return s_, store, br, lg, sent_
+
+
+def f_entry(n, quotes=None, cfg=None):
+    FQ.clear()
+    FQ.update(FQ_DAY if quotes is None else quotes)
+    at(2026, 10, 22, 15, 18)
+    PRICE["ltp"] = 100.0
+    s_, st_, b_, lg_, sent_ = fdesk(cfg)
+    s_.on_message(msg(n, SAMPLE, 15, 18))
+    s_.step()
+    return s_, st_, b_, lg_, sent_
+
+
+s36, st36, b36, lg36, sent36 = f_entry(3601)
+j0 = st36.open_job()
+check("the BTST of Thu 22 Oct: NIFTY27OCT2622800CE x130 @ 100, target 210",
+      j0 and j0["contract"]["symbol"] == "NIFTY27OCT2622800CE" and j0["position"]["qty"] == 130
+      and j0["target_price"] == 210.0)
+at(2026, 10, 22, 15, 20)
+PRICE["ltp"] = 94.05                                             # -5.95%
+s36.step()
+check("down 5.95%: nothing (more than 6% is the line)",
+      st36.open_job()["job_id"] == j0["job_id"] and not st36.open_job().get("flip"))
+at(2026, 10, 22, 15, 21)
+PRICE["ltp"] = 93.5                                              # -6.5%
+s36.step()
+old36, new36 = st36.get_job(j0["job_id"]), st36.open_job()
+check("down 6.5%: the target cancelled, the BTST sold at market (93.5) - closed flip_loss",
+      old36["status"] == "closed" and old36["result"]["exit_reason"] == "flip_loss"
+      and old36["result"]["exit_price"] == 93.5 and old36["result"]["net_pnl"] < 0
+      and [o["kind"] for o in old36["orders"]] == ["buy", "target", "target_cancel", "exit"], str(old36.get("result"))[:200])
+check("...the other side bought: index 22,700, the 22,800 CE 100 above it -> the 22,600 PE 100 below (same expiry, "
+      "not the 3 Nov one), 2 lots @ 98 - a job of its own, target 196 = 2 x its price",
+      new36 and new36["job_id"] != j0["job_id"] and new36["flip_of"] == j0["job_id"] and new36["no_topup"]
+      and new36["contract"]["symbol"] == "NIFTY27OCT2622600PE" and new36["contract"]["token"] == "FP22600"
+      and "role" not in new36["contract"] and new36["position"]["qty"] == 130 and new36["position"]["avg_price"] == 98.0
+      and new36["target_price"] == 196.0 and [o["kind"] for o in new36["orders"]] == ["buy", "target"]
+      and new36["signal"]["side"] == "PE" and new36["signal"]["price"] == 98.0 and new36["trade_date"] == "2026-10-22"
+      and not new36.get("hedge"), str({k: new36.get(k) for k in ("contract", "position", "target_price")})[:300])
+check("...the BTST's record: where it went and why (index, the strike as far on the other side)",
+      old36["flip"]["action"] == "flipped" and old36["flip"]["to"] == new36["job_id"] and old36["flip"]["spot"] == 22700.0
+      and old36["flip"]["spot_how"] == "the index" and old36["flip"]["mirror"] == 22600.0
+      and old36["flip"]["loss_pct"] == 6.5, str(old36.get("flip"))[:300])
+check("...Telegram told: switching sides, then FLIP BOUGHT", any("switching sides" in x for x in sent36)
+      and any("FLIP BOUGHT" in x for x in sent36))
+FQ["FP22600"] = 80.0                                              # the flip down 18% the same day
+at(2026, 10, 22, 15, 25)
+s36.step()
+check("the flip down 18% the same day: it never flips again",
+      st36.open_job()["job_id"] == new36["job_id"] and len(st36.recent_jobs()) == 2)
+at(2026, 10, 23, 9, 15, 40)
+FQ["FP22600"] = 60.0                                              # -38.8%
+s36.step()
+j36 = st36.open_job()
+check("Fri 23 Oct, opened -38.8%: the target back in (196) - no top-up, no limit buy (the flip's rule)",
+      j36["decision"] and j36["target_price"] == 196.0 and not j36.get("topups") and not j36.get("limit_topup")
+      and j36["orders"][-1]["kind"] == "target_day2" and any("no top-up" in x for x in sent36), str(j36.get("decision")))
+at(2026, 10, 23, 11, 0)
+FQ["FP22600"] = 40.0                                              # -59%
+s36.step()
+j36 = st36.open_job()
+check("...down 59%: still nothing added, no trailing", not j36.get("topups") and j36["position"]["qty"] == 130
+      and not (j36.get("trail") or {}).get("active") and float(j36.get("topped_pct") or 0) == 0)
+at(2026, 10, 23, 15, 30, 2)
+FQ["FP22600"] = 45.0
+s36.step()
+r36 = st36.get_job(new36["job_id"])["result"]
+check("...out at 15:30 at market like any BTST: time_exit; flip_of in its metrics, nothing averaged",
+      r36["exit_reason"] == "time_exit" and r36["flip_of"] == j0["job_id"] and not r36["averaged"] and r36["topups"] == 0,
+      str(r36)[:200])
+
+s36, st36, b36, lg36, sent36 = f_entry(3602)
+jb36 = st36.open_job()
+at(2026, 10, 22, 15, 44, 10)
+PRICE["ltp"] = 90.0
+s36.step()
+j36 = st36.open_job()
+check("down 10% at 15:44:10 - past 15:44 (60 s before the 15:45 close): nothing sold, the BTST kept, said once",
+      j36["job_id"] == jb36["job_id"] and j36["flip"]["action"] == "kept" and j36["flip"]["why"] == "too late"
+      and [o["kind"] for o in j36["orders"]] == ["buy", "target"] and sum("too late" in x for x in sent36) == 1)
+at(2026, 10, 22, 15, 44, 40)
+s36.step()
+check("...and not said again", sum("too late" in x for x in sent36) == 1 and st36.open_job()["job_id"] == jb36["job_id"])
+at(2026, 10, 23, 9, 15, 40)
+PRICE["ltp"] = 65.0
+s36.step()
+j36 = st36.open_job()
+check("...next day, opened -35%: the usual rules - the -30% top-up bought",
+      j36["job_id"] == jb36["job_id"] and j36.get("topups") and j36["topups"][0]["step"] == "first", str(j36.get("topups")))
+
+s36, st36, b36, lg36, sent36 = f_entry(3603, quotes={"99926000": 22700.0})
+at(2026, 10, 22, 15, 22)
+PRICE["ltp"] = 92.0
+s36.step()
+j36 = st36.open_job()
+check("no price for the 22,600 PE: nothing sold - the BTST kept with its target, the reason said",
+      j36["status"] == "open" and j36["flip"]["action"] == "waiting"
+      and "no price for NIFTY27OCT2622600PE" in j36["flip"]["why"] and [o["kind"] for o in j36["orders"]] == ["buy", "target"]
+      and any("not switched" in x for x in sent36), str(j36.get("flip"))[:200])
+FQ["FP22600"] = 97.0
+at(2026, 10, 22, 15, 23)
+s36.step()
+check("...its price there a minute later: switched",
+      st36.get_job(j36["job_id"])["result"]["exit_reason"] == "flip_loss"
+      and st36.open_job()["contract"]["symbol"] == "NIFTY27OCT2622600PE" and st36.open_job()["position"]["avg_price"] == 97.0)
+
+s36, st36, b36, lg36, sent36 = f_entry(3604, quotes={"2": 93.5, "4": 193.5, "FP22600": 98.0})   # no index quote
+at(2026, 10, 22, 15, 22)
+PRICE["ltp"] = 93.5
+s36.step()
+o36 = st36.get_job(st36.recent_jobs()[-1]["job_id"])
+check("the index not quoted: from the 22,800 CE and PE (22,800 + 93.5 - 193.5 = 22,700) - the 22,600 PE",
+      o36["flip"]["spot_how"] == "put-call parity" and o36["flip"]["spot"] == 22700.0
+      and st36.open_job()["contract"]["symbol"] == "NIFTY27OCT2622600PE", str(o36.get("flip"))[:200])
+
+s36, st36, b36, lg36, sent36 = f_entry(3605)
+b36._funds = 100.0                                               # the account nearly empty after the buy
+at(2026, 10, 22, 15, 22)
+PRICE["ltp"] = 93.5
+s36.step()
+j36 = st36.open_job()
+check("not enough money for the other side (Rs 100 + the BTST's ~Rs 12,155 < ~Rs 13,377): nothing sold, kept",
+      j36["contract"]["symbol"] == "NIFTY27OCT2622800CE" and j36["flip"]["action"] == "waiting"
+      and "needs about" in j36["flip"]["why"], str(j36.get("flip"))[:200])
+
+s36, st36, b36, lg36, sent36 = f_entry(3606, cfg={"flip_enabled": False})
+at(2026, 10, 22, 15, 22)
+PRICE["ltp"] = 80.0
+s36.step()
+check("flip_enabled false: down 20% on the entry day, kept as before",
+      st36.open_job()["contract"]["symbol"] == "NIFTY27OCT2622800CE" and not st36.open_job().get("flip"))
+# paper, the real price watch: the BTST's price read by an LTP call a moment ago, the flip's must come at once
+_pw = PriceWatch(rest_quote=lambda c: {"ltp": {"2": 93.5, "FP22600": 98.0}[str(c["token"])], "high": 0},
+                use_ws=False, log=lambda *_: None, ltp_poll_sec=1.0, today=lambda: CLOCK["t"].date())
+_pw0 = _pw.price({"token": "2", "symbol": "NIFTY27OCT2622800CE", "exchange": "NFO"})
+check("the price watch: a new contract (the flip's) priced at once, though the last LTP call was a moment ago",
+      _pw0 == 93.5 and _pw.price({"token": "FP22600", "symbol": "NIFTY27OCT2622600PE", "exchange": "NFO"}) == 98.0)
+import shutil as _sh, subprocess as _sp, tempfile as _tf                      # noqa: E402
+if _sh.which("node"):
+    with _tf.NamedTemporaryFile("w", suffix=".js", delete=False) as _f:
+        _f.write("\n".join(_re.findall(r"<script>(.*?)</script>", web.PAGE, _re.S)))
+    _r = _sp.run([_sh.which("node"), "--check", _f.name], capture_output=True, text=True)
+    check("the page's script parses (node --check)", _r.returncode == 0, _r.stderr[:300])
+check("the page: the exit reason and the entry-day / flip rows",
+      'flip_loss: "Down 6%+ on the entry day - switched to the other side"' in web.PAGE
+      and "<td>Entry day</td>" in web.PAGE and "<td>Flip</td>" in web.PAGE and "no top-up at any price" in web.PAGE)
 
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

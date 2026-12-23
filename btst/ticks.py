@@ -202,6 +202,7 @@ class PriceWatch:
                 self.token, self.symbol, self.last, self.contract = tok, c["symbol"], {}, c
                 self.marked, self.base_high, self.top = None, None, None
                 self.low_marked, self.bottom = None, None
+                self.last_rest = 0.0            # its first price at once (the entry-day flip buys it this pass)
             self.log(fmt("INFO", "price", f"watching {c['symbol']} ({tok}, {c['exchange']})"))
 
     def release(self):

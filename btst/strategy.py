@@ -73,7 +73,25 @@ gift_reversal_points (100) or more against the trade (down for a CE, up for a
 PE) from its 09:11 price: in profit, or down less than
 gift_reversal_max_loss_pct (10%) on the average, the trade is sold at market
 at once - the target not waited for; down 10% or more it is held, the rules
-above go on, and it is checked again on every new price (_gift_reversal).
+above go on, and it is checked again on every new price: once held it is sold
+only when better than gift_reversal_recover_pct (-5% - owner, 23 Dec 2026;
+-10% before) while GIFT is still 100+ against (_gift_reversal).
+The entry-day flip (owner, 23 Dec 2026): on day D itself, from the buy until
+flip_stop_before_close_sec (60 s) before market_close, the BTST more than
+flip_loss_pct (6%) below its average buy is sold at market and the OTHER side
+bought (a CE trade turns into a PE, a PE into a CE): same index, same expiry,
+the strike as far from the index on the other side (index 26,000, a 25,750 PE
+-> the 26,250 CE; the nearest strike listed), the BTST's amount (trade_pct of
+the principal), target target_mult (2 x) its own buy price. That trade (the
+flip, a job of its own: flip_of) then follows every rule above - the AMO, the
+09:11 GIFT target, the GIFT turn, the exit at 15:30, a new signal - except the
+top-ups: none at all, no limit buy, no trailing, and no expiry hedge of its
+own (the BTST's hedge, if it has one, stays on its own rules). It never flips
+again. Everything the switch needs (the strike, its price, the lots, the
+funds) is settled before the BTST is sold: anything missing, the BTST is kept
+and looked at again every flip_retry_sec (10). Too late - the sell cannot be
+done before the cut-off - nothing is done: the BTST is kept and the rules
+above go on (_entry_day_flip).
 Every target change (placed, AMO, trailed, replaced) is kept on the job
 (target_history), and the trailing state (trail) with each step.
 The exchange cancels every order at the close. Live, the target goes back in
@@ -142,7 +160,12 @@ RULE_DEFAULTS = {"exit_at": "15:30", "exit_for_new_signal": True, "topup_first_l
                  "gift_target_max_mult": 3.9, "gift_target_deduct": 0.2, "gift_target_until": "09:15",
                  "gift_target_small_points": 50.0, "gift_target_small_mult": 1.72,
                  "gift_reversal_enabled": True, "gift_reversal_from": "09:35", "gift_reversal_points": 100.0,
-                 "gift_reversal_max_loss_pct": 10.0, "gift_reversal_fresh_sec": 30}
+                 "gift_reversal_max_loss_pct": 10.0, "gift_reversal_fresh_sec": 30, "gift_reversal_recover_pct": 5.0,
+                 "flip_enabled": True, "flip_loss_pct": 6.0, "flip_stop_before_close_sec": 60, "flip_retry_sec": 10}
+
+# The index itself (the flip's strike is as far from it on the other side): exchange and token for a quote.
+INDEX_SPOT = {"NIFTY": ("NSE", "99926000"), "BANKNIFTY": ("NSE", "99926009"), "FINNIFTY": ("NSE", "99926037"),
+              "MIDCPNIFTY": ("NSE", "99926074"), "SENSEX": ("BSE", "99919000")}
 
 
 def _no_channel(job):
@@ -162,6 +185,13 @@ def _hm(s):
 
 def _secs(t):
     return t.hour * 3600 + t.minute * 60 + t.second
+
+
+def _clock(secs):
+    """HH:MM:SS for seconds since midnight (HH:MM on the minute)."""
+    secs = int(round(secs))
+    h, m, s = secs // 3600, (secs % 3600) // 60, secs % 60
+    return f"{h:02d}:{m:02d}" + (f":{s:02d}" if s else "")
 
 
 def _first_line(text, n=90):
@@ -629,7 +659,8 @@ class BtstStrategy:
             self._exit_market(job, "target (watched)")
             return
         if now.date().isoformat() <= job["trade_date"]:
-            return                              # the entry day: nothing more until tomorrow
+            self._entry_day_flip(job, ltp)      # the entry day: only the -6% switch to the other side
+            return
         planned = self._next_session(datetime.fromisoformat(job["trade_date"]).date())
         if now.date() > planned:                # the desk was down on the planned day: out now
             self._log("exit", f"the trade was due out on {planned} (the desk was not running then) - "
@@ -671,7 +702,8 @@ class BtstStrategy:
         The trade in profit, or down less than gift_reversal_max_loss_pct (10%)
         on its average: sold at market at once, the target not waited for.
         Down 10% or more: held (said once), the rules go on, and it is checked
-        again on every new price - sold the moment it is better than -10%
+        again on every new price - sold the moment it is better than
+        gift_reversal_recover_pct (-5% - owner, 23 Dec 2026; -10% before)
         while GIFT is still 100+ against. No 09:11 price, or GIFT not recording
         or older than gift_reversal_fresh_sec (30 s): nothing. True if it sold."""
         if not self.c("gift_reversal_enabled", True) or not ltp:
@@ -699,15 +731,19 @@ class BtstStrategy:
         pct = 100.0 * (float(ltp) - avg) / avg
         lim = float(self.c("gift_reversal_max_loss_pct", 10.0))
         rec = dict(job.get("gift_reversal") or {})
+        back = float(self.c("gift_reversal_recover_pct", 5.0))
+        held = rec.get("action") == "held"      # held at -10% or worse: sold only once better than -5%
+        bar = back if held else lim
         seen = {"ref": ref, "ref_at": gt.get("at"), "gift": gift, "gift_at": live.get("at"),
                 "against": round(against, 2), "ltp": float(ltp), "pnl_pct": round(pct, 2)}
         what = (f"GIFT Nifty {gift:,.1f} is {against:.0f} points against our {side} since its "
                 f"{str(gt.get('at') or '')[11:16]} price {ref:,.1f} ({pts:g}+)")
-        if pct > -lim:
+        if pct > -bar:
             if rec.get("action") != "sold":
                 self.store.update_job(jid, set_={"gift_reversal": dict(rec, **seen, action="sold", sold_at=self._ts(),
                                                                        first_at=rec.get("first_at") or self._ts())})
-                self._say(f"{what} - the market may be turning: the trade is {pct:+.1f}% (better than -{lim:g}%) - "
+                self._say(f"{what} - the market may be turning: the trade is {pct:+.1f}% (better than -{bar:g}%"
+                          + (f", held since it was -{lim:g}% or worse" if held else "") + ") - "
                           f"selling at market now, not waiting for the target {float(job['target_price']):.2f}",
                           jid, True, "exit", "TRADE")
             self._exit_market(self.store.get_job(jid) or job, "gift_reversal")
@@ -716,7 +752,7 @@ class BtstStrategy:
             self.store.update_job(jid, set_={"gift_reversal": dict(seen, action="held", held_at=self._ts(),
                                                                    first_at=self._ts())})
             self._say(f"{what}, but the trade is {pct:+.1f}% (-{lim:g}% or worse) - held, the rules go on; sold the "
-                      f"moment it is better than -{lim:g}% while GIFT stays {pts:g}+ against", jid, True, "exit", "WARN")
+                      f"moment it is better than -{back:g}% while GIFT stays {pts:g}+ against", jid, True, "exit", "WARN")
         return False
 
     def _status_line(self, job, ltp, st):
@@ -777,10 +813,16 @@ class BtstStrategy:
         job["decision"] = decision
         first, second = float(self.c("topup_first_loss_pct", 30.0)), float(self.c("topup_second_loss_pct", 50.0))
         lim = float(self.c("limit_topup_loss_pct", 0) or 0)
-        expiry = self._expiry_day(job)
-        limit = lim > 0 and pnl_pct >= -first - 1e-9 and not job.get("limit_topup") and not expiry  # down 30% at most
+        flip = bool(job.get("no_topup"))        # the entry-day flip: no top-up of any kind (owner, 23 Dec 2026)
+        expiry = self._expiry_day(job) and not flip
+        limit = lim > 0 and pnl_pct >= -first - 1e-9 and not job.get("limit_topup") and not expiry and not flip
         fl = self.c("floor_target_pct", 10.0)
-        if expiry:
+        if flip:
+            self._say(f"session open: {ltp:.2f} vs the buy {base:.2f} = {pnl_pct:+.1f}%. {job['contract']['symbol']} is "
+                      f"the entry-day flip of {job.get('flip_of')}: no top-up, no limit buy, no trailing - the target "
+                      f"{float(job['target_price']):.2f} and the GIFT rules only; out at {self.c('exit_at', '15:30')} "
+                      f"if not hit", jid, True, "decision")
+        elif expiry:
             e = self._topup_levels(job)[1]
             ep = self.c("expiry_target_pct", 5.0)
             self._say(f"session open: {ltp:.2f} vs the buy {base:.2f} = {pnl_pct:+.1f}%. {job['contract']['symbol']} "
@@ -840,7 +882,7 @@ class BtstStrategy:
         -87% for 100%, a limit buy placed at the open (_expiry_limits) - at
         market only if it was refused; the target then the new average + 5%.
         True if it acted this pass."""
-        if not ltp or job.get("status") != "open":
+        if not ltp or job.get("status") != "open" or job.get("no_topup"):   # the flip: no top-up (23 Dec 2026)
             return False
         base = float(job["position"]["entry_price"])
         low, low_ms = self._session_low(job, ltp)
@@ -2067,6 +2109,186 @@ class BtstStrategy:
             return
         self._close(job, reason, px, sell)
 
+    # ── the entry-day flip (owner, 23 Dec 2026) ─────────────────────────────
+    def _flip_cutoff(self):
+        """The last second a switch is started: flip_stop_before_close_sec (60) before market_close (15:45)."""
+        return _hm(self.c("market_close", "15:45")) - float(self.c("flip_stop_before_close_sec", 60))
+
+    def _entry_day_flip(self, job, ltp):
+        """Day D, the BTST more than flip_loss_pct (6%) below its average: sold at
+        market and the other side bought - see the module's note. Every check
+        before the sell; anything missing: kept, looked at again every
+        flip_retry_sec (10). Past the cut-off: nothing done, kept (said once).
+        A flip never flips again. True if it acted this pass."""
+        if not self.c("flip_enabled", True) or job.get("flip_of") or job.get("status") != "open":
+            return False
+        jid = job["job_id"]
+        fl = dict(job.get("flip") or {})
+        if fl.get("action") in ("kept", "flipped", "failed", "no_switch"):
+            return False
+        if fl.get("action") == "selling":       # the sell went in on an earlier pass and is not done yet
+            return self._flip_go(job, fl)
+        if not ltp:
+            return False
+        avg = float(job["position"]["avg_price"])
+        loss = 100.0 * (avg - float(ltp)) / avg
+        lim = float(self.c("flip_loss_pct", 6.0))
+        if loss <= lim + 1e-9:
+            return False
+        cut = self._flip_cutoff()
+        if _secs(self.now()) >= cut:
+            self.store.update_job(jid, set_={"flip": dict(fl, action="kept", at=self._ts(), ltp=float(ltp),
+                                                         loss_pct=round(loss, 2), why="too late")})
+            self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}) - past {_clock(cut)}, too late to "
+                      f"switch sides before the {self.c('market_close', '15:45')} close: the BTST is kept, the usual "
+                      f"rules go on", jid, True, "flip", "WARN")
+            return False
+        if fl.get("tried_at") and time.time() - float(fl.get("tried_clock") or 0) < float(self.c("flip_retry_sec", 10)):
+            return False
+        plan, why = self._flip_plan(job, float(ltp))
+        if plan is None:
+            new = dict(fl, action="waiting", why=why, tried_at=self._ts(), tried_clock=time.time(),
+                       loss_pct=round(loss, 2), ltp=float(ltp))
+            self.store.update_job(jid, set_={"flip": new})
+            if why != fl.get("why"):
+                self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}) - not switched: {why}. The BTST "
+                          f"is kept; looked at again every {float(self.c('flip_retry_sec', 10)):g} s until "
+                          f"{_clock(cut)}", jid, True, "flip", "WARN")
+            return False
+        nc = plan["contract"]
+        fl = dict(fl, **plan, action="selling", at=self._ts(), ltp=float(ltp), avg=avg, loss_pct=round(loss, 2),
+                  why=None)
+        self.store.update_job(jid, set_={"flip": fl})
+        self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}, more than {lim:g}%) the day it was bought - "
+                  f"switching sides: {job['contract']['symbol']} sold at market, then {nc['symbol']} x{plan['qty']} "
+                  f"(~{plan['quote']:.2f}; index {plan['spot']:,.2f}, as far on the other side) bought, target "
+                  f"{self.target_mult(nc['index']):g} x its price, no top-up", jid, True, "flip", "TRADE")
+        return self._flip_go(self.store.get_job(jid) or job, fl)
+
+    def _index_spot(self, c):
+        """(the index now, how) - its own quote; else from the option's strike by put-call parity
+        (strike + CE - PE of that expiry). (None, why) if neither."""
+        ex_tok = INDEX_SPOT.get(str(c["index"]).upper())
+        if self.quotes_fn is None:
+            return None, "no quote source"
+        if ex_tok:
+            q = self.quotes_fn([{"exchange": ex_tok[0], "token": ex_tok[1], "symbol": c["index"]}]) or {}
+            v = q.get(ex_tok[1]) or q.get(str(ex_tok[1]))
+            if v and float(v) > 0:
+                return float(v), "the index"
+        other = [x for x in H.chain(self.master_fn(), c["index"], H.other_side(c["side"]), c["expiry_date"])
+                 if abs(float(x["strike"]) - float(c["strike"])) < 1e-6]
+        if other:
+            q = {str(k): v for k, v in (self.quotes_fn([other[0], c]) or {}).items()}
+            mine, theirs = q.get(str(c["token"])), q.get(str(other[0]["token"]))
+            if mine and theirs:
+                ce, pe = (mine, theirs) if c["side"] == "CE" else (theirs, mine)
+                return float(c["strike"]) + float(ce) - float(pe), "put-call parity"
+        return None, f"no {c['index']} price"
+
+    def _flip_plan(self, job, ltp):
+        """(plan, None) or (None, why): the other side's strike as far from the index, its price, the lots
+        (the BTST's amount) and the funds - all settled before anything is sold."""
+        c, pos = job["contract"], job["position"]
+        side = H.other_side(c["side"])
+        try:
+            spot, how = self._index_spot(c)
+            if spot is None:
+                return None, how
+            cands = H.chain(self.master_fn(), c["index"], side, c["expiry_date"])
+            if not cands:
+                return None, f"no {c['index']} {side} expiring {c['expiry_date']} in the scrip master"
+            want = 2 * spot - float(c["strike"])
+            nc = min(cands, key=lambda x: (abs(float(x["strike"]) - want), float(x["strike"])))
+            nc = {k: v for k, v in nc.items() if k != "role"}      # a trade of its own, not a hedge
+            q = {str(k): v for k, v in (self.quotes_fn([nc]) or {}).items()}
+            px = q.get(str(nc["token"]))
+            if not px or float(px) <= 0:
+                return None, f"no price for {nc['symbol']}"
+            px = float(px)
+            lots, sizing = self._size(nc, px)
+            if not lots:
+                return None, f"{nc['symbol']} @ {px:g}: {sizing}"
+            qty = lots * int(nc["lot_size"])
+            need = px * qty * 1.05
+            held = int(pos["qty"]) - int((job.get("exit_sold") or {}).get("qty") or 0)
+            funds = self.broker.funds()
+            if funds is not None and funds + held * ltp < need:
+                return None, (f"{nc['symbol']} x{qty} needs about Rs {need:,.0f}; the account has Rs {funds:,.0f} "
+                              f"+ about Rs {held * ltp:,.0f} from the BTST's sale")
+        except Exception as e:
+            self._log("flip", f"{job['job_id']}: {e!r}\n{traceback.format_exc()}", "ERROR")
+            return None, f"error while choosing the strike: {e!r}"
+        return {"contract": nc, "quote": px, "lots": lots, "qty": qty, "sizing": sizing, "spot": round(spot, 2),
+                "spot_how": how, "mirror": round(want, 2), "from_strike": float(c["strike"]),
+                "from_side": c["side"]}, None
+
+    def _flip_go(self, job, fl):
+        """The BTST sold (tried again every pass until the cut-off), then the other side bought."""
+        jid = job["job_id"]
+        if job.get("status") == "open":
+            if _secs(self.now()) >= self._flip_cutoff():
+                part = int((job.get("exit_sold") or {}).get("qty") or 0)
+                self.store.update_job(jid, set_={"flip": dict(fl, action="kept", why="the sell not done by the cut-off")})
+                self._say(f"the sell for the switch did not go through by {_clock(self._flip_cutoff())} - the BTST is "
+                          f"kept, the usual rules go on"
+                          + (f". {part} of it WAS sold: check the Angel app" if part else ""),
+                          jid, True, "flip", "ERROR" if part else "WARN")
+                return False
+            self._exit_market(job, "flip_loss")
+            job = self.store.get_job(jid) or job
+            if job.get("status") == "open":
+                return True                     # not (all) sold: the next pass tries again
+        reason = (job.get("result") or {}).get("exit_reason")
+        if reason != "flip_loss":               # the target filled at the cancel, nothing held, ...
+            self.store.update_job(jid, set_={"flip": dict(fl, action="no_switch", why=f"closed {reason}")})
+            self._say(f"the BTST closed ({reason}) - nothing to switch, the other side not bought", jid, True,
+                      "flip", "WARN")
+            return True
+        self._flip_enter(job, fl)
+        return True
+
+    def _flip_enter(self, old, fl):
+        """The other side bought at market: a job of its own (flip_of), the target target_mult x its buy
+        price, no top-up and no hedge (_session_start, _topup_rules, _hedge_due)."""
+        now, oid = self.now(), old["job_id"]
+        nc = fl["contract"]
+        today = now.date()
+        sig = {"indices": nc["index"], "strike_price": float(nc["strike"]), "side": nc["side"],
+               "price": fl["quote"], "parsed_by": "flip", "flip_of": oid}
+        job = {"job_id": self.store.new_job_id(), "status": "entering", "mode": self.broker.mode,
+               "trade_date": old["trade_date"], "created_at": now.isoformat(timespec="seconds"),
+               "message": old.get("message"), "signal": sig, "orders": [], "events": [],
+               "flip_of": oid, "no_topup": True, "contract": nc, "ltp_at_signal": fl["quote"],
+               "days_to_expiry": days_left(nc, today), "lots": fl["lots"], "sizing": fl["sizing"]}
+        jid = self.store.insert_job(job)
+        self.store.update_job(oid, set_={"flip": dict(fl, action="buying", to=jid)})
+        qty = int(fl["qty"])
+        self._log("order", f"BUY {nc['symbol']} x{qty} at market (the flip of {oid})", "TRADE")
+        buy = self.broker.buy_market(nc, qty)
+        buy.update(kind="buy", at=self._ts())
+        self.store.add_order(jid, buy)
+        if not buy.get("ok"):
+            self.store.update_job(jid, set_={"status": "failed", "reject_reason": buy.get("error")})
+            self.store.update_job(oid, set_={"flip": dict(fl, action="failed", to=jid, why=buy.get("error"))})
+            self._say(f"the switch: BTST sold, but BUY {nc['symbol']} x{qty} not filled ({buy.get('error')}) - "
+                      f"no trade open now", jid, True, "flip", "ERROR")
+            return
+        q, px = int(buy["filled"]), float(buy["avg_price"])
+        mult = self.target_mult(nc["index"])
+        target = tick_round(px * mult, nc["tick"], up=True)
+        pos = {"qty": q, "avg_price": round(px, 2), "invested": round(px * q, 2),
+               "entry_price": round(px, 2), "entry_qty": q, "entry_at": self._ts()}
+        self.store.update_job(jid, set_={"status": "open", "position": pos, "target_price": target,
+                                         "target_mult": mult, "ltp_high": px, "ltp_low": px,
+                                         "signal": dict(sig, price=round(px, 2))})
+        self.store.update_job(oid, set_={"flip": dict(fl, action="flipped", to=jid, bought=round(px, 2), qty=q)})
+        self._start_recording(jid, nc, pos["entry_at"], today)
+        self._say(f"FLIP BOUGHT {nc['symbol']} x{q} @ {px:.2f} (Rs {px * q:,.0f}) - the other side of {oid} "
+                  f"({old['contract']['symbol']}, down {fl['loss_pct']:.1f}%); target {target:.2f} = {mult:g} x its "
+                  f"price; no top-up, no hedge; the usual exit rules", jid, True, "flip", "TRADE")
+        self._place_target(self.store.get_job(jid), target, "target")
+
     # ── close and metrics ───────────────────────────────────────────────────
     def _cost(self, orders):
         if self.cm is None:
@@ -2129,6 +2351,7 @@ class BtstStrategy:
             "held_hours": round((now - entered).total_seconds() / 3600.0, 2),
             "days_to_expiry_at_entry": job.get("days_to_expiry"),
             "mode": job.get("mode"),
+            "flip_of": job.get("flip_of"),
         }
         self.store.update_job(jid, set_={"status": "closed", "result": metrics})
         self._log("close", f"metrics {jid}: " + ", ".join(f"{k}={v}" for k, v in metrics.items()))
@@ -2140,7 +2363,8 @@ class BtstStrategy:
     def _hedge_due(self, job):
         """The BTST's option expires on the next session: the other side's hedge goes in with it."""
         c = (job or {}).get("contract") or {}
-        if not self.c("hedge_enabled", True) or not c.get("expiry_date") or job.get("hedge") or not job.get("position"):
+        if (not self.c("hedge_enabled", True) or not c.get("expiry_date") or job.get("hedge") or not job.get("position")
+                or job.get("flip_of")):         # the flip: no hedge of its own (owner, 23 Dec 2026)
             return False
         nxt = self._next_session(datetime.fromisoformat(job["trade_date"]).date())
         return c["expiry_date"] == nxt.isoformat()
