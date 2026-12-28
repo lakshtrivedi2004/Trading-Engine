@@ -4836,11 +4836,11 @@ def fdesk(cfg=None, funds=1e9):
     return s_, store, br, lg, sent_
 
 
-def f_entry(n, quotes=None, cfg=None):
+def f_entry(n, quotes=None, cfg=None, buy=100.0):
     FQ.clear()
     FQ.update(FQ_DAY if quotes is None else quotes)
     at(2026, 10, 22, 15, 18)
-    PRICE["ltp"] = 100.0
+    PRICE["ltp"] = buy
     s_, st_, b_, lg_, sent_ = fdesk(cfg)
     s_.on_message(msg(n, SAMPLE, 15, 18))
     s_.step()
@@ -4853,17 +4853,18 @@ check("the BTST of Thu 22 Oct: NIFTY27OCT2622800CE x130 @ 100, target 210",
       j0 and j0["contract"]["symbol"] == "NIFTY27OCT2622800CE" and j0["position"]["qty"] == 130
       and j0["target_price"] == 210.0)
 at(2026, 10, 22, 15, 20)
-PRICE["ltp"] = 94.05                                             # -5.95%
+PRICE["ltp"] = 98.8                                              # -5.9% from the signal's 105
 s36.step()
-check("down 5.95%: nothing (more than 6% is the line)",
+check("98.80: down 5.9% from the signal's 105 (1.2% from the buy 100): nothing (more than 6% is the line)",
       st36.open_job()["job_id"] == j0["job_id"] and not st36.open_job().get("flip"))
 at(2026, 10, 22, 15, 21)
-PRICE["ltp"] = 93.5                                              # -6.5%
+PRICE["ltp"] = 98.0                                              # -6.67% from 105 (only -2% from the buy)
 s36.step()
 old36, new36 = st36.get_job(j0["job_id"]), st36.open_job()
-check("down 6.5%: the target cancelled, the BTST sold at market (93.5) - closed flip_loss",
+check("98.00: down 6.67% from the signal's 105 - from the SIGNAL, not the buy (owner, 28 Dec 2026): the target "
+      "cancelled, the BTST sold at market (98) - closed flip_loss",
       old36["status"] == "closed" and old36["result"]["exit_reason"] == "flip_loss"
-      and old36["result"]["exit_price"] == 93.5 and old36["result"]["net_pnl"] < 0
+      and old36["result"]["exit_price"] == 98.0 and old36["result"]["net_pnl"] < 0
       and [o["kind"] for o in old36["orders"]] == ["buy", "target", "target_cancel", "exit"], str(old36.get("result"))[:200])
 check("...the other side bought: index 22,700, the 22,800 CE 100 above it -> the 22,600 PE 100 below (same expiry, "
       "not the 3 Nov one), 2 lots @ 98 - a job of its own, target 196 = 2 x its price",
@@ -4876,7 +4877,10 @@ check("...the other side bought: index 22,700, the 22,800 CE 100 above it -> the
 check("...the BTST's record: where it went and why (index, the strike as far on the other side)",
       old36["flip"]["action"] == "flipped" and old36["flip"]["to"] == new36["job_id"] and old36["flip"]["spot"] == 22700.0
       and old36["flip"]["spot_how"] == "the index" and old36["flip"]["mirror"] == 22600.0
-      and old36["flip"]["loss_pct"] == 6.5, str(old36.get("flip"))[:300])
+      and old36["flip"]["loss_pct"] == 6.67 and old36["flip"]["ref"] == 105.0 and old36["flip"]["ref_how"] == "signal"
+      and old36["flip"]["avg"] == 100.0, str(old36.get("flip"))[:300])
+check("...said from the signal's price", any("vs the signal's 105, bought 100.00" in x for x in sent36)
+      and any("from the signal)" in x and "FLIP BOUGHT" in x for x in sent36))
 check("...Telegram told: switching sides, then FLIP BOUGHT", any("switching sides" in x for x in sent36)
       and any("FLIP BOUGHT" in x for x in sent36))
 FQ["FP22600"] = 80.0                                              # the flip down 18% the same day
@@ -4904,6 +4908,24 @@ r36 = st36.get_job(new36["job_id"])["result"]
 check("...out at 15:30 at market like any BTST: time_exit; flip_of in its metrics, nothing averaged",
       r36["exit_reason"] == "time_exit" and r36["flip_of"] == j0["job_id"] and not r36["averaged"] and r36["topups"] == 0,
       str(r36)[:200])
+
+# 28 Dec 2026: BANKNIFTY 63500 PE, signal 310, bought 324.20 (+4.6%), flipped at 304 - -6.2% from the buy, -1.9%
+# from the signal. Here: signal 105, bought 109
+s36, st36, b36, lg36, sent36 = f_entry(3607, buy=109.0)
+jq36 = st36.open_job()
+at(2026, 10, 22, 15, 20)
+PRICE["ltp"] = 102.0                                             # -6.4% from the buy 109, -2.9% from the signal 105
+s36.step()
+check("bought 109 on a signal of 105, now 102: -6.4% from the buy but -2.9% from the signal - nothing (28 Dec: "
+      "this flipped)", st36.open_job()["job_id"] == jq36["job_id"] and not st36.open_job().get("flip")
+      and [o["kind"] for o in st36.open_job()["orders"]] == ["buy", "target"])
+at(2026, 10, 22, 15, 21)
+PRICE["ltp"] = 98.5                                              # -6.19% from 105
+s36.step()
+oq36 = st36.get_job(jq36["job_id"])
+check("...98.50: -6.19% from the signal's 105: switched", oq36["result"]["exit_reason"] == "flip_loss"
+      and oq36["flip"]["loss_pct"] == 6.19 and oq36["flip"]["avg"] == 109.0
+      and st36.open_job()["contract"]["symbol"] == "NIFTY27OCT2622600PE", str(oq36.get("flip"))[:200])
 
 s36, st36, b36, lg36, sent36 = f_entry(3602)
 jb36 = st36.open_job()
@@ -4965,6 +4987,49 @@ PRICE["ltp"] = 80.0
 s36.step()
 check("flip_enabled false: down 20% on the entry day, kept as before",
       st36.open_job()["contract"]["symbol"] == "NIFTY27OCT2622800CE" and not st36.open_job().get("flip"))
+# the BTST's expiry hedge on a flip: on the flip's side now - sold at market (owner, 28 Dec 2026)
+sH36, stH36, bH36, lgH36, sentH36 = h_entry(3610, px=dict(PE_PX, **{"99926000": 22700.0}))
+jH36 = stH36.open_job()
+check("a CE BTST expiring the next session (Mon 26 Oct, the 27 Oct option): its 22,200 PE hedge bought",
+      (jH36.get("hedge") or {}).get("status") == "open" and jH36["hedge"]["contract"]["symbol"].endswith("22200PE"))
+h_at(sH36, 26, 15, 20, btst=98.0)                                # -6.67% from the signal's 105
+oH36, nH36 = stH36.get_job(jH36["job_id"]), stH36.open_job()
+hH36 = oH36["hedge"]
+check("down 6.67% from the signal: switched to the 22,600 PE - and the BTST's 22,200 PE hedge (the flip's side now) "
+      "sold at market in the same pass: its target cancelled first (never two sells), closed 'flip'",
+      oH36["flip"]["action"] == "flipped" and nH36["contract"]["symbol"].endswith("22600PE")
+      and hH36["status"] == "closed" and hH36["result"]["exit_reason"] == "flip"
+      and hH36["result"]["exit_price"] == 2.55
+      and [o["kind"] for o in hH36["orders"]] == ["hedge_buy", "hedge_target", "hedge_target_cancel", "hedge_exit"]
+      and not [o for o in bH36.orders.values() if o["side"] == "SELL" and o["status"] == "open"
+               and o["price"] == hH36["target_price"]], str({k: hH36.get(k) for k in ("status", "result")})[:300])
+check("...said: FLIP BOUGHT names the hedge sold, then HEDGE CLOSED (flip)",
+      any("FLIP BOUGHT" in x and "hedge NIFTY27OCT2622200PE sold at market" in x for x in sentH36)
+      and any("HEDGE CLOSED" in x and "(flip)" in x for x in sentH36))
+check("...the flip has no hedge of its own", not nH36.get("hedge"))
+sH36, stH36, bH36, lgH36, sentH36 = h_entry(3611, px=dict(PE_PX, **{"99926000": 22700.0}))
+jH36 = stH36.open_job()
+PX.pop("P22200")                                                  # the hedge not priced: its sell not filled
+h_at(sH36, 26, 15, 43, btst=98.0)
+h_at(sH36, 26, 15, 43, sec=30)
+hH36 = stH36.get_job(jH36["job_id"])["hedge"]
+check("the hedge's sell not filled at the flip (no price): kept open, said once, tried every pass",
+      stH36.get_job(jH36["job_id"])["flip"]["action"] == "flipped" and hH36["status"] == "open"
+      and hH36["exit_failures"] == 2 and sum("hedge EXIT SELL" in x for x in sentH36) == 1, str(hH36.get("result")))
+h_at(sH36, 26, 16, 0)
+check("...the market closed: nothing tried", stH36.get_job(jH36["job_id"])["hedge"].get("exit_failures") == 2)
+h_at(sH36, 27, 9, 15, hedge=1.1, sec=30)
+hH36 = stH36.get_job(jH36["job_id"])["hedge"]
+check("...Tue 27 Oct, the next open (its expiry day): sold at market (1.10) - its target of the 26th not placed again",
+      hH36["status"] == "closed" and hH36["result"]["exit_reason"] == "flip" and hH36["result"]["exit_price"] == 1.1
+      and [o["kind"] for o in hH36["orders"]][-1] == "hedge_exit"
+      and not any(o["kind"] == "hedge_target" and str(o.get("at", ""))[:10] == "2026-10-27" for o in hH36["orders"]),
+      str(hH36.get("result"))[:200])
+sH36, stH36, bH36, lgH36, sentH36 = h_entry(3612, px=dict(PE_PX, **{"99926000": 22700.0}))
+jH36 = stH36.open_job()
+h_at(sH36, 26, 15, 20, btst=99.0)                                 # -5.7% from 105: no flip
+check("no flip (-5.7% from the signal): the hedge untouched, its target resting",
+      stH36.get_job(jH36["job_id"])["hedge"]["status"] == "open" and not stH36.get_job(jH36["job_id"]).get("flip"))
 # paper, the real price watch: the BTST's price read by an LTP call a moment ago, the flip's must come at once
 _pw = PriceWatch(rest_quote=lambda c: {"ltp": {"2": 93.5, "FP22600": 98.0}[str(c["token"])], "high": 0},
                 use_ws=False, log=lambda *_: None, ltp_poll_sec=1.0, today=lambda: CLOCK["t"].date())
@@ -4978,7 +5043,9 @@ if _sh.which("node"):
     _r = _sp.run([_sh.which("node"), "--check", _f.name], capture_output=True, text=True)
     check("the page's script parses (node --check)", _r.returncode == 0, _r.stderr[:300])
 check("the page: the exit reason and the entry-day / flip rows",
-      'flip_loss: "Down 6%+ on the entry day - switched to the other side"' in web.PAGE
+      'flip_loss: "Down 6%+ from the signal\'s price on the entry day - switched to the other side"' in web.PAGE
+      and 'flip: "The BTST switched sides - the hedge sold with it"' in web.PAGE
+      and "from the signal's price" in web.PAGE
       and "<td>Entry day</td>" in web.PAGE and "<td>Flip</td>" in web.PAGE and "no top-up at any price" in web.PAGE)
 
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")

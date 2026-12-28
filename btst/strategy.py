@@ -78,7 +78,10 @@ only when better than gift_reversal_recover_pct (-5% - owner, 23 Dec 2026;
 -10% before) while GIFT is still 100+ against (_gift_reversal).
 The entry-day flip (owner, 23 Dec 2026): on day D itself, from the buy until
 flip_stop_before_close_sec (60 s) before market_close, the BTST more than
-flip_loss_pct (6%) below its average buy is sold at market and the OTHER side
+flip_loss_pct (6%) below the SIGNAL's price (the channel's "Buy 310"; the
+average buy only if the signal has none - owner, 28 Dec 2026: the buy before,
+and a fill 4.6% above the signal flipped at -1.9% from it) is sold at market
+and the OTHER side
 bought (a CE trade turns into a PE, a PE into a CE): same index, same expiry,
 the strike as far from the index on the other side (index 26,000, a 25,750 PE
 -> the 26,250 CE; the nearest strike listed), the BTST's amount (trade_pct of
@@ -86,7 +89,10 @@ the principal), target target_mult (2 x) its own buy price. That trade (the
 flip, a job of its own: flip_of) then follows every rule above - the AMO, the
 09:11 GIFT target, the GIFT turn, the exit at 15:30, a new signal - except the
 top-ups: none at all, no limit buy, no trailing, and no expiry hedge of its
-own (the BTST's hedge, if it has one, stays on its own rules). It never flips
+own. The BTST's hedge, if it has one, is sold at market once the flip is
+bought - it is on the flip's side now (owner, 28 Dec 2026; kept before); not
+sold at once (the market closed, no price): every pass from the next open
+until it is (_hedge_manage). It never flips
 again. Everything the switch needs (the strike, its price, the lots, the
 funds) is settled before the BTST is sold: anything missing, the BTST is kept
 and looked at again every flip_retry_sec (10). Too late - the sell cannot be
@@ -2115,7 +2121,8 @@ class BtstStrategy:
         return _hm(self.c("market_close", "15:45")) - float(self.c("flip_stop_before_close_sec", 60))
 
     def _entry_day_flip(self, job, ltp):
-        """Day D, the BTST more than flip_loss_pct (6%) below its average: sold at
+        """Day D, the BTST more than flip_loss_pct (6%) below the signal's price (the
+        average buy if the signal has none - owner, 28 Dec 2026): sold at
         market and the other side bought - see the module's note. Every check
         before the sell; anything missing: kept, looked at again every
         flip_retry_sec (10). Past the cut-off: nothing done, kept (said once).
@@ -2131,15 +2138,19 @@ class BtstStrategy:
         if not ltp:
             return False
         avg = float(job["position"]["avg_price"])
-        loss = 100.0 * (avg - float(ltp)) / avg
+        sigpx = float((job.get("signal") or {}).get("price") or 0)
+        ref = sigpx if sigpx > 0 else avg       # from the signal's price, not the fill (owner, 28 Dec 2026)
+        loss = 100.0 * (ref - float(ltp)) / ref
         lim = float(self.c("flip_loss_pct", 6.0))
+        vs = f"{float(ltp):.2f} vs the signal's {ref:g}, bought {avg:.2f}" if sigpx > 0 else \
+            f"{float(ltp):.2f} vs the buy {avg:.2f} - the signal had no price"
         if loss <= lim + 1e-9:
             return False
         cut = self._flip_cutoff()
         if _secs(self.now()) >= cut:
             self.store.update_job(jid, set_={"flip": dict(fl, action="kept", at=self._ts(), ltp=float(ltp),
-                                                         loss_pct=round(loss, 2), why="too late")})
-            self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}) - past {_clock(cut)}, too late to "
+                                                         loss_pct=round(loss, 2), ref=ref, why="too late")})
+            self._say(f"down {loss:.1f}% ({vs}) - past {_clock(cut)}, too late to "
                       f"switch sides before the {self.c('market_close', '15:45')} close: the BTST is kept, the usual "
                       f"rules go on", jid, True, "flip", "WARN")
             return False
@@ -2148,18 +2159,18 @@ class BtstStrategy:
         plan, why = self._flip_plan(job, float(ltp))
         if plan is None:
             new = dict(fl, action="waiting", why=why, tried_at=self._ts(), tried_clock=time.time(),
-                       loss_pct=round(loss, 2), ltp=float(ltp))
+                       loss_pct=round(loss, 2), ref=ref, ltp=float(ltp))
             self.store.update_job(jid, set_={"flip": new})
             if why != fl.get("why"):
-                self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}) - not switched: {why}. The BTST "
+                self._say(f"down {loss:.1f}% ({vs}) - not switched: {why}. The BTST "
                           f"is kept; looked at again every {float(self.c('flip_retry_sec', 10)):g} s until "
                           f"{_clock(cut)}", jid, True, "flip", "WARN")
             return False
         nc = plan["contract"]
-        fl = dict(fl, **plan, action="selling", at=self._ts(), ltp=float(ltp), avg=avg, loss_pct=round(loss, 2),
-                  why=None)
+        fl = dict(fl, **plan, action="selling", at=self._ts(), ltp=float(ltp), avg=avg, ref=ref,
+                  ref_how="signal" if sigpx > 0 else "buy", loss_pct=round(loss, 2), why=None)
         self.store.update_job(jid, set_={"flip": fl})
-        self._say(f"down {loss:.1f}% ({float(ltp):.2f} vs the buy {avg:.2f}, more than {lim:g}%) the day it was bought - "
+        self._say(f"down {loss:.1f}% ({vs}; more than {lim:g}%) the day it was bought - "
                   f"switching sides: {job['contract']['symbol']} sold at market, then {nc['symbol']} x{plan['qty']} "
                   f"(~{plan['quote']:.2f}; index {plan['spot']:,.2f}, as far on the other side) bought, target "
                   f"{self.target_mult(nc['index']):g} x its price, no top-up", jid, True, "flip", "TRADE")
@@ -2250,7 +2261,8 @@ class BtstStrategy:
 
     def _flip_enter(self, old, fl):
         """The other side bought at market: a job of its own (flip_of), the target target_mult x its buy
-        price, no top-up and no hedge (_session_start, _topup_rules, _hedge_due)."""
+        price, no top-up and no hedge (_session_start, _topup_rules, _hedge_due); the BTST's hedge sold
+        (_hedge_manage, the same pass)."""
         now, oid = self.now(), old["job_id"]
         nc = fl["contract"]
         today = now.date()
@@ -2284,9 +2296,13 @@ class BtstStrategy:
                                          "signal": dict(sig, price=round(px, 2))})
         self.store.update_job(oid, set_={"flip": dict(fl, action="flipped", to=jid, bought=round(px, 2), qty=q)})
         self._start_recording(jid, nc, pos["entry_at"], today)
+        oh = (self.store.get_job(oid) or old).get("hedge") or {}
+        hs = (f"; the BTST's hedge {oh['contract']['symbol']} sold at market - it is on this side now"
+              if oh.get("status") == "open" and oh.get("contract") else "")
         self._say(f"FLIP BOUGHT {nc['symbol']} x{q} @ {px:.2f} (Rs {px * q:,.0f}) - the other side of {oid} "
-                  f"({old['contract']['symbol']}, down {fl['loss_pct']:.1f}%); target {target:.2f} = {mult:g} x its "
-                  f"price; no top-up, no hedge; the usual exit rules", jid, True, "flip", "TRADE")
+                  f"({old['contract']['symbol']}, down {fl['loss_pct']:.1f}% from "
+                  f"{'the buy' if fl.get('ref_how') == 'buy' else 'the signal'}); target {target:.2f} = {mult:g} x "
+                  f"its price; no top-up, no hedge of its own{hs}; the usual exit rules", jid, True, "flip", "TRADE")
         self._place_target(self.store.get_job(jid), target, "target")
 
     # ── close and metrics ───────────────────────────────────────────────────
@@ -2547,6 +2563,11 @@ class BtstStrategy:
             elif st and st["status"] != h.get("target_last_status"):
                 h["target_last_status"] = st["status"]
                 self._hedge_save(jid, h)
+        if (job.get("flip") or {}).get("action") == "flipped":
+            # the BTST switched sides: the hedge is on the flip's side now - sold at market (owner, 28 Dec
+            # 2026); the market closed or no fill: every pass from the next open until it is
+            self._hedge_exit(job, h, "flip")
+            return
         if today > xd or (today == xd and _secs(now) >= _hm(self.c("exit_at", "15:30"))):
             self._hedge_exit(job, h, "time_exit" if today == xd else "overdue_exit")
             return
