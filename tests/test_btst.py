@@ -5048,5 +5048,272 @@ check("the page: the exit reason and the entry-day / flip rows",
       and "from the signal's price" in web.PAGE
       and "<td>Entry day</td>" in web.PAGE and "<td>Flip</td>" in web.PAGE and "no top-up at any price" in web.PAGE)
 
+section("37. 29 Dec 2026: an AMO entry for a late signal; a trade sold outside the desk; an expired option; a "
+        "refused sell not sent every pass (owner, 29 Dec 2026)")
+check("config/btst.json and the code's defaults: a refused exit sell again after 30 s; nothing sold after 15:31 on "
+      "its expiry day", _shipped24.get("exit_reject_retry_sec") == 30 and _shipped24.get("expiry_sell_until") == "15:31")
+C37 = {"exit_at": "15:30", "scan_end": "15:45", "gift_target_modify_gap_sec": 0}
+
+
+def d37(cfg=None):
+    s_, st_, b_, lg_, sent_ = desk(cfg={**C37, **(cfg or {})})
+    s_.gift_fetch = gift_at
+    GT.update(price=22600.0, fail=0)
+    return s_, st_, b_, lg_, sent_
+
+
+def bought37(n, cfg=None, day=22):
+    at(2026, 10, day, 15, 18)
+    PRICE["ltp"] = 100.0
+    s_, st_, b_, lg_, sent_ = d37(cfg)
+    s_.on_message(msg(n, SAMPLE, 15, 18, day=day))
+    s_.step()
+    return s_, st_, b_, lg_, sent_
+
+
+# ── closed in the books: sold in the Angel app ──
+s37, st37, b37, lg37, sent37 = bought37(3701)
+j37 = st37.open_job()
+st37.update_job(j37["job_id"], set_={"exit_requested": {"at": "2026-10-23T15:44:03+05:30", "what": "SENSEX ...",
+                                                        "signal": {}, "message": {"id": 1, "date": "x", "text": ""}}})
+at(2026, 10, 23, 19, 40)
+ok37 = s37.close_outside(j37["job_id"], 6.95, at="2026-10-23T13:21:17+05:30", why="sold in the Angel app")
+c37 = st37.get_job(j37["job_id"])
+check("close_outside: closed 'sold outside the desk' @ 6.95 at 13:21:17 (Angel's time), no order sent, to be checked",
+      ok37 and c37["status"] == "closed" and c37["result"]["exit_reason"] == "sold outside the desk"
+      and c37["result"]["exit_price"] == 6.95 and c37["result"]["closed_at"] == "2026-10-23T13:21:17+05:30"
+      and c37["result"]["needs_review"] and c37["orders"][-1]["kind"] == "outside_sell"
+      and c37["result"]["net_pnl"] < 0 and st37.open_job() is None, str(c37.get("result"))[:300])
+s37.resume()
+check("...the signal it was being sold for is not entered from it after a restart",
+      c37["exit_requested"]["entered"].startswith("not entered") and s37.pending_entry is None)
+
+s37, st37, b37, lg37, sent37 = bought37(3702)
+at(2026, 10, 23, 9, 15, 30)
+s37.step()
+j37 = st37.open_job()
+to37 = j37["target_order"]
+at(2026, 10, 23, 13, 21, 20)
+PRICE["ltp"] = 95.0
+s37.step()
+b37.pos[j37["contract"]["symbol"]] = 0                          # sold in the Angel app, the target cancelled there
+b37.orders[to37["order_id"]]["status"] = "cancelled"
+at(2026, 10, 23, 13, 21, 25)
+s37.step()
+c37 = st37.get_job(j37["job_id"])
+check("the target found cancelled and the account holding none: sold outside the desk - closed in the books (the "
+      "last price, 95), said; no target placed again, no sell sent",
+      c37["status"] == "closed" and c37["result"]["exit_reason"] == "sold outside the desk"
+      and c37["result"]["exit_price"] == 95.0 and not [o for o in c37["orders"] if o.get("kind") in ("exit", "target_day2")
+                                                      and o.get("at", "") >= "2026-10-23T13:21"]
+      and any("sold outside the" in x for x in sent37), str(c37.get("result"))[:200])
+
+s37, st37, b37, lg37, sent37 = bought37(3703)
+at(2026, 10, 23, 9, 15, 30)
+s37.step()
+j37 = st37.open_job()
+b37.orders[j37["target_order"]["order_id"]]["status"] = "cancelled"   # cancelled, the trade still held
+at(2026, 10, 23, 11, 0)
+s37.step()
+s37.step()
+check("...cancelled but still held: kept open (only a sale outside closes it), the account asked once",
+      st37.open_job()["job_id"] == j37["job_id"] and st37.open_job().get("outside_checked") == j37["target_order"]["order_id"])
+
+# ── a refused sell: again only after exit_reject_retry_sec ──
+s37, st37, b37, lg37, sent37 = bought37(3704)
+at(2026, 10, 23, 9, 15, 30)
+s37.step()
+sells37 = []
+
+
+def _rej37(c, q):
+    sells37.append(q)
+    return {"ok": False, "status": "rejected", "error": "Insufficient Funds", "filled": 0}
+
+
+b37.sell_market = _rej37
+for sec in (0, 1, 2, 5, 9):
+    at(2026, 10, 23, 15, 30, sec)
+    s37.step()
+check("15:30, the exit sell refused by Angel (Insufficient Funds): sent once in 10 s of passes, not every pass "
+      "(29 Dec: 527 sells), Telegram told once",
+      len(sells37) == 1 and sum("EXIT SELL" in x for x in sent37) == 1 and st37.open_job()["exit_fail"]["n"] == 1,
+      str(sells37))
+s37.cfg["exit_reject_retry_sec"] = 0
+at(2026, 10, 23, 15, 30, 40)
+s37.step()
+check("...after the wait: tried again, only logged this time", len(sells37) == 2
+      and sum("EXIT SELL" in x for x in sent37) == 1 and st37.open_job()["exit_fail"]["n"] == 2)
+
+# ── its option expired: closed in the books, not in the way of a new signal ──
+s37, st37, b37, lg37, sent37 = bought37(3705, day=21)
+j37 = st37.open_job()
+check("Wed 21 Oct: the 22 Oct option (it expires the next session)", j37["contract"]["expiry_date"] == "2026-10-22")
+at(2026, 10, 22, 9, 15, 30)
+s37.step()
+sells37.clear()
+b37.sell_market = _rej37
+at(2026, 10, 22, 15, 30, 0)
+s37.step()
+at(2026, 10, 22, 15, 30, 50)
+s37.step()
+check("its expiry day: the 15:30 exit sell refused - still open at 15:30:50", st37.open_job()["job_id"] == j37["job_id"])
+at(2026, 10, 22, 15, 31, 0)
+s37.step()
+c37 = st37.get_job(j37["job_id"])
+check("...15:31: it stopped trading at 15:30 - closed in the books as expired at its last price, to be checked, "
+      "said; no sell after 15:31",
+      c37["status"] == "closed" and c37["result"]["exit_reason"] == "expired (not sold - check the Angel app)"
+      and c37["result"]["needs_review"] and len(sells37) == 1 and any("expired 2026-10-22" in x for x in sent37),
+      str(c37.get("result"))[:200])
+
+s37, st37, b37, lg37, sent37 = bought37(3706, day=21)
+j37 = st37.open_job()
+at(2026, 10, 22, 9, 15, 30)
+s37.step()
+b37.sell_market = _rej37
+at(2026, 10, 22, 15, 30, 0)
+s37.step()
+del b37.sell_market                                              # the paper broker's own sell again
+at(2026, 10, 22, 15, 44, 3)
+s37.on_message(msg(3707, SAMPLE, 15, 44, day=22))
+s37.step()
+n37 = st37.open_job()
+check("a signal at 15:44 while the expired trade is still open: that one closed as expired, the new one bought "
+      "(29 Dec: the SENSEX call was lost to it)",
+      st37.get_job(j37["job_id"])["result"]["exit_reason"].startswith("expired") and n37
+      and n37["job_id"] != j37["job_id"] and n37["trade_date"] == "2026-10-22" and n37["position"]["qty"] == 65,
+      str(n37 and n37.get("status")))
+
+# ── the AMO entry ──
+SIG37 = {"indices": "NIFTY", "strike_price": 22800.0, "side": "CE", "price": 105.0}
+M37 = {"id": 3710, "date": datetime(2026, 10, 22, 15, 44, 3, tzinfo=IST), "text": SAMPLE}
+
+
+def amo37(cfg=None):
+    s_, st_, b_, lg_, sent_ = d37({"gift_target_enabled": True, **(cfg or {})})
+    st_.save_gift_session({"session_id": "2026-10-22-S2", "day": "2026-10-22", "session": 2,
+                           "start": "2026-10-22T16:35:00+05:30", "first": 22600.0,
+                           "first_at": "2026-10-22T16:35:04+05:30", "expiry": "27-Oct-2026"})
+    at(2026, 10, 22, 19, 45)
+    PRICE["ltp"] = 110.0
+    jid_ = s_.amo_entry(SIG37, {"parsed_by": "ai"}, M37)
+    return s_, st_, b_, lg_, sent_, jid_
+
+
+at(2026, 10, 22, 15, 40)
+s37, st37, b37, lg37, sent37 = d37()
+check("amo_entry while the market is open: not placed", s37.amo_entry(SIG37, {"parsed_by": "ai"}, M37) is None
+      and any("only after the close" in x for x in lg37))
+s37, st37, b37, lg37, sent37, jid37 = amo37()
+a37 = st37.get_job(jid37)
+check("19:45 Thu 22 Oct: the 15:44 signal NIFTY 22800 CE @ 105 as an AMO BUY LIMIT 105 for the Fri 23 Oct open - "
+      "the day's BTST (status amo_entry), target 210 = 2 x, GIFT's 16:35 open 22,600 kept as the base",
+      a37["status"] == "amo_entry" and a37["trade_date"] == "2026-10-22" and a37["contract"]["symbol"] == "NIFTY27OCT2622800CE"
+      and a37["amo_entry"]["price"] == 105.0 and a37["amo_entry"]["qty"] == 65 and a37["amo_entry"]["for_day"] == "2026-10-23"
+      and a37["amo_entry"]["order"]["variety"] == "AMO" and a37["orders"][0]["kind"] == "amo_buy"
+      and a37["target_price"] == 210.0 and a37["gift_base"]["price"] == 22600.0
+      and st37.open_job() is None and st37.job_for_trade_date("2026-10-22")["job_id"] == jid37
+      and any("AMO BUY placed" in x for x in sent37), str({k: a37.get(k) for k in ("status", "amo_entry")})[:300])
+check("...one a day: a second one refused", s37.amo_entry(SIG37, {"parsed_by": "ai"}, M37) is None)
+at(2026, 10, 22, 19, 46)
+s37.step()
+check("...the evening: nothing bought, the page's note says it waits for the open",
+      st37.get_job(jid37)["status"] == "amo_entry" and "AMO BUY NIFTY27OCT2622800CE x65 @ 105" in s37.status_note
+      and b37.orders[a37["amo_entry"]["order"]["order_id"]]["status"] == "open")
+GT["price"] = 22790.0
+at(2026, 10, 23, 9, 13, 2)
+s37.step()
+a37 = st37.get_job(jid37)
+check("Fri 09:13: GIFT +190 since its 16:35 open - the target 2.7 x 105 = 283.50 before the buy (the usual rule), "
+      "no order yet", a37["status"] == "amo_entry" and a37["target_price"] == 283.5
+      and (a37.get("gift_target") or {}).get("applied") and len(a37["orders"]) == 1, str(a37.get("gift_target"))[:200])
+PRICE["ltp"] = 104.0
+at(2026, 10, 23, 9, 15, 5)
+s37.step()
+a37 = st37.get_job(jid37)
+check("09:15, 104: the AMO buy fills at 105 - an open BTST of 22 Oct, 65 @ 105, said",
+      a37["status"] == "open" and a37["position"]["qty"] == 65 and a37["position"]["avg_price"] == 105.0
+      and any("AMO BUY FILLED" in x for x in sent37), str(a37.get("position")))
+at(2026, 10, 23, 9, 15, 6)
+s37.step()
+a37 = st37.get_job(jid37)
+check("...the next pass: the open's decision and the target 283.50 at the exchange - the usual rules",
+      a37.get("decision") and a37["orders"][-1]["kind"] == "target_day2" and a37["target_order"]["price"] == 283.5)
+PRICE["ltp"] = 120.0
+at(2026, 10, 23, 15, 30, 2)
+s37.step()
+r37 = st37.get_job(jid37)["result"]
+check("...out at 15:30 at market like any BTST", r37["exit_reason"] == "time_exit" and r37["exit_price"] == 120.0)
+row37 = next(r for r in stats.by_day([a37]) if r.get("job_id") == jid37)
+check("...the trades table's row has the AMO entry", row37["amo_entry"]["price"] == 105.0
+      and row37["amo_entry"]["for_day"] == "2026-10-23")
+
+s37, st37, b37, lg37, sent37, jid37 = amo37()
+PRICE["ltp"] = 118.0
+for hm in ((9, 15, 5), (12, 0, 0)):
+    at(2026, 10, 23, *hm)
+    s37.step()
+check("never down to 105: the AMO buy rests", st37.get_job(jid37)["status"] == "amo_entry")
+at(2026, 10, 23, 15, 30, 1)
+s37.step()
+a37 = st37.get_job(jid37)
+check("...15:30: cancelled - not filled, no trade, said", a37["status"] == "not_filled" and "15:30 reached" in
+      a37["reject_reason"] and st37.open_job() is None and any("not filled" in x for x in sent37))
+
+s37, st37, b37, lg37, sent37, jid37 = amo37()
+PRICE["ltp"] = 118.0
+at(2026, 10, 23, 9, 15, 5)
+s37.step()
+PRICE["ltp"] = 110.0                                             # still above its 105: not filled
+at(2026, 10, 23, 15, 20)
+s37.on_message(msg(3711, SAMPLE, 15, 20, day=23))
+s37.step()
+a37, n37 = st37.get_job(jid37), st37.open_job()
+check("a new signal at 15:20 while it still rests: the AMO buy cancelled (not filled) and the new signal bought",
+      a37["status"] == "not_filled" and "the new signal" in a37["reject_reason"] and n37
+      and n37["trade_date"] == "2026-10-23" and n37["position"]["avg_price"] == 110.0, str(a37.get("reject_reason")))
+
+s37, st37, b37, lg37, sent37, jid37 = amo37()
+PRICE["ltp"] = 118.0
+at(2026, 10, 23, 9, 15, 5)
+s37.step()
+PRICE["ltp"] = 100.0                                             # it reaches 105 just as the signal comes
+at(2026, 10, 23, 15, 21)
+s37.on_message(msg(3712, SAMPLE, 15, 21, day=23))
+s37.step()
+a37, n37 = st37.get_job(jid37), st37.open_job()
+check("...filled just before the cancel: an open trade of 22 Oct - sold for the new signal, the new one bought",
+      a37["status"] == "closed" and a37["result"]["exit_reason"] == "new_signal" and n37
+      and n37["trade_date"] == "2026-10-23", str(a37.get("result"))[:200])
+
+s37, st37, b37, lg37, sent37, jid37 = amo37()
+b2_ = PaperBtstBroker(lambda c: PRICE["ltp"], funds=1e9, log=lambda *_: None, today=lambda: CLOCK["t"].date())
+s2_ = BtstStrategy(s37.cfg, st37, b2_, lambda: MASTER, Model(GOOD), "test_channel", log=lg37.append,
+                   now=lambda: CLOCK["t"], notifier=SimpleNamespace(send=sent37.append), cost_model=CostModel.load())
+s2_.gift_fetch = gift_at
+at(2026, 10, 22, 21, 0)
+s2_.resume()
+PRICE["ltp"] = 103.0
+at(2026, 10, 23, 9, 15, 5)
+s2_.step()
+check("paper, a restart in the night: the AMO buy adopted from MongoDB, filled at the open",
+      st37.get_job(jid37)["status"] == "open" and any("resuming the AMO entry" in x for x in lg37 + sent37))
+
+# ── the expiry hedge past 15:31 ──
+sH37, stH37, bH37, lgH37, sentH37 = h_entry(3720)
+jH37 = stH37.open_job()
+PX.pop("P22200")                                                  # no price: its exit sell fails
+h_at(sH37, 27, 15, 30, sec=5)
+check("the hedge on its expiry day, its 15:30 sell not filled: still open",
+      stH37.get_job(jH37["job_id"])["hedge"]["status"] == "open")
+h_at(sH37, 27, 15, 31, sec=0)
+hH37 = stH37.get_job(jH37["job_id"])["hedge"]
+check("...15:31: closed as expired (to be checked) - no more sells", hH37["status"] == "closed"
+      and hH37["result"]["exit_reason"].startswith("expired") and hH37["result"]["needs_review"], str(hH37.get("result"))[:200])
+check("the page: the new exit names and the AMO entry row",
+      '"sold outside the desk": "Sold outside the desk (Angel app) - check it"' in web.PAGE
+      and 'amo = r.status === "amo_entry"' in web.PAGE)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

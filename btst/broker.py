@@ -393,6 +393,41 @@ class AngelBtstBroker:
         self.log(fmt("TRADE", "broker", f"AMO {oid} accepted for the next open: {(st or {}).get('status', '?')}"))
         return dict(order, ok=True, status=(st or {}).get("status", "amo"), error=None)
 
+    def place_amo_buy(self, c, qty, price, day=None):
+        """An after-market LIMIT buy for the next session (DAY, CARRYFORWARD) - a
+        signal entered by AMO at its price (owner, 29 Dec 2026). Like
+        place_amo_sell: a NORMAL order sent after the close, held by Angel as an
+        AMO for the open. Recorded as variety AMO."""
+        if len(self._slices(c, qty)) > 1:
+            return self._sliced(self.place_amo_buy, c, qty, price)
+        oid, uid, err = self._send(self._params(c, "BUY", qty, price, "DAY"))
+        order = {"side": "BUY", "order_id": oid, "uid": uid, "qty": int(qty), "price_sent": round(price, 2),
+                 "duration": "DAY", "variety": "AMO"}
+        if err:
+            return dict(order, ok=False, error=err, status="refused")
+        self.sleep(1.0)
+        st = self.order_state(order)
+        if st and st["status"] in ("rejected", "cancelled"):
+            self.log(fmt("ERROR", "broker", f"AMO buy {oid} {st['status']}: {st['text']}"))
+            return dict(order, ok=False, error=st["text"] or st["status"], status=st["status"])
+        self.log(fmt("TRADE", "broker", f"AMO buy {oid} accepted for the next open: {(st or {}).get('status', '?')}"))
+        return dict(order, ok=True, status=(st or {}).get("status", "amo"), error=None)
+
+    def sold_price(self, c):
+        """The day's average SELL price in the contract from Angel's positions (its
+        sellavgprice), or None - the price of a sale made outside the desk."""
+        try:
+            r = self.api.position() or {}
+        except Exception as e:
+            self.log(fmt("WARN", "broker", f"positions unreadable: {e!r}"))
+            return None
+        rows = (r.get("data") or []) if isinstance(r, dict) else []
+        for p in rows:
+            if str(p.get("tradingsymbol")) == c["symbol"] and int(_num(p.get("sellqty"))) > 0:
+                px = float(_num(p.get("sellavgprice")))
+                return px if px > 0 else None
+        return None
+
     def _live_id(self, order):
         """The order's id at Angel now, read by its uid: an AMO gets a new one
         when Angel sends it to the exchange at 09:00, and the AMO's id is then
@@ -577,6 +612,32 @@ class PaperBtstBroker:
         self.log(fmt("TRADE", "broker", f"paper {oid} BUY {c['symbol']} x{qty} LIMIT {price:.2f} resting "
                                         f"(LTP {ltp}; fills when a trade reaches {price:.2f})"))
         return out
+
+    def place_amo_buy(self, c, qty, price, day=None):
+        """An AMO limit buy for the next session (`day`): never filled tonight, at
+        the open and after like a limit buy (order_state)."""
+        oid = self._new(c, "BUY", qty, price, "DAY", day=day)
+        self.log(fmt("TRADE", "broker", f"paper {oid} AMO BUY {c['symbol']} x{qty} LIMIT {price:.2f} for {day}"))
+        return {"side": "BUY", "order_id": oid, "uid": oid, "qty": int(qty), "price_sent": price, "duration": "DAY",
+                "variety": "AMO", "ok": True, "status": "open", "error": None}
+
+    def sold_price(self, c):
+        return None
+
+    def adopt_amo_buy(self, job):
+        """After a restart: a pending AMO entry's buy, from MongoDB."""
+        a = job.get("amo_entry") or {}
+        o = a.get("order") or {}
+        if not (o.get("ok") and o.get("order_id")) or o.get("order_id") in self.orders:
+            return
+        from datetime import date
+        try:
+            d = date.fromisoformat(str(a.get("for_day") or "")[:10])
+        except ValueError:
+            d = self.today()
+        self._new(job["contract"], "BUY", int(o["qty"]), float(a["price"]), "DAY", oid=o["order_id"], day=d)
+        self.log(fmt("INFO", "broker", f"paper: adopted the AMO buy {o['order_id']} of {job['job_id']} after the "
+                                       f"restart - {job['contract']['symbol']} x{o['qty']} @ {a['price']} for {d}"))
 
     def modify_sell(self, order, c, qty, price):
         """Move the resting paper target to `price`; the highest price is

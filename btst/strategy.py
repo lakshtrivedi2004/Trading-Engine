@@ -167,7 +167,8 @@ RULE_DEFAULTS = {"exit_at": "15:30", "exit_for_new_signal": True, "topup_first_l
                  "gift_target_small_points": 50.0, "gift_target_small_mult": 1.72,
                  "gift_reversal_enabled": True, "gift_reversal_from": "09:35", "gift_reversal_points": 100.0,
                  "gift_reversal_max_loss_pct": 10.0, "gift_reversal_fresh_sec": 30, "gift_reversal_recover_pct": 5.0,
-                 "flip_enabled": True, "flip_loss_pct": 6.0, "flip_stop_before_close_sec": 60, "flip_retry_sec": 10}
+                 "flip_enabled": True, "flip_loss_pct": 6.0, "flip_stop_before_close_sec": 60, "flip_retry_sec": 10,
+                 "exit_reject_retry_sec": 30, "expiry_sell_until": "15:31"}
 
 # The index itself (the flip's strike is as far from it on the other side): exchange and token for a quote.
 INDEX_SPOT = {"NIFTY": ("NSE", "99926000"), "BANKNIFTY": ("NSE", "99926009"), "FINNIFTY": ("NSE", "99926037"),
@@ -403,6 +404,16 @@ class BtstStrategy:
                       f"today's is {done['job_id']} ({done.get('status')})", area="signal", level="WARN")
             return
         j = self.store.open_job()
+        if j and self._expired_out(j):          # its option stopped trading today: done, not in the way (29 Dec)
+            j = self.store.open_job()
+        if not j:
+            aj = self.store.amo_entry_job()
+            if aj and str(aj.get("trade_date") or "") < today and self._market_open(self.now()):
+                if not self._amo_entry_stop(aj, f"the new signal {what}"):
+                    self._say(f"signal {what} ignored - the AMO buy of {aj['job_id']} is not confirmed cancelled",
+                              aj["job_id"], True, "signal", "ERROR")
+                    return
+                j = self.store.open_job()       # it filled before the cancel: an open trade, sold for the signal
         if j:
             if self._sells_for_signal(j, today):
                 self._exit_for_signal(j, res, m, what)
@@ -651,6 +662,11 @@ class BtstStrategy:
                 return
             exiting = bool((job.get("exit_requested") or {}) and not job["exit_requested"].get("entered")) \
                 or _secs(now) >= _hm(self.c("exit_at", "15:30"))   # our own exit cancelled it: no new target
+            if (st and st["final"] and st["status"] in ("cancelled", "rejected") and not exiting
+                    and job.get("outside_checked") != to.get("order_id")):
+                self.store.update_job(jid, set_={"outside_checked": to.get("order_id")})
+                if self._sold_outside(job):     # cancelled and sold in the Angel app (owner, 29 Dec 2026)
+                    return
             if (st and to.get("kind") == "amo_target" and st["status"] in ("rejected", "cancelled")
                     and now.date().isoformat() > job["trade_date"] and not exiting):
                 self._say(f"the AMO target {to.get('order_id')} was {st['status']} at the open"
@@ -1938,7 +1954,7 @@ class BtstStrategy:
         now, jid = self.now(), job["job_id"]
         t = _secs(now)
         if (now.date() != self._next_session(datetime.fromisoformat(job["trade_date"]).date())
-                or t < _hm(self.c("gift_target_at", "09:11")) or job.get("status") != "open"):
+                or t < _hm(self.c("gift_target_at", "09:11")) or job.get("status") not in ("open", "amo_entry")):
             return False
         if job.get("topups"):
             if not gt:
@@ -2063,6 +2079,10 @@ class BtstStrategy:
                             f"Rs {(ltp - p['avg_price']) * p['qty']:+,.0f} on {p['qty']} @ {p['avg_price']:.2f}")
 
     def _exit_market(self, job, reason):
+        ef = job.get("exit_fail") or {}
+        if (ef.get("status") == "rejected"     # refused by Angel (funds, RMS): again only after exit_reject_retry_sec
+                and time.time() - float(ef.get("clock") or 0) < float(self.c("exit_reject_retry_sec", 30))):
+            return
         job = self._limit_topup_stop(job, reason)[0]   # never a buy left resting; what it bought is sold too
         jid, c = job["job_id"], job["contract"]
         q = int(job["position"]["qty"])
@@ -2097,8 +2117,18 @@ class BtstStrategy:
         sell.update(kind="exit", at=self._ts(), reason=reason)
         self.store.add_order(jid, sell)
         if not sell.get("ok"):
-            self._say(f"EXIT SELL {c['symbol']} x{q} not filled ({sell.get('error')}) - retrying; "
-                      f"check the Angel app", jid, True, "order", "ERROR")
+            n = int(ef.get("n") or 0) + 1
+            rej = sell.get("status") == "rejected"
+            self.store.update_job(jid, set_={"exit_fail": {"n": n, "at": self._ts(), "clock": time.time(),
+                                                           "status": sell.get("status"), "error": sell.get("error")}})
+            again = (f"tried again every {float(self.c('exit_reject_retry_sec', 30)):g} s" if rej
+                     else "retrying")
+            if n == 1:
+                self._say(f"EXIT SELL {c['symbol']} x{q} not filled ({sell.get('error')}) - {again}; "
+                          f"check the Angel app", jid, True, "order", "ERROR")
+            else:
+                self._log("order", f"EXIT SELL {c['symbol']} x{q} not filled, try {n} ({sell.get('error')}) - {again}",
+                          "ERROR" if n % 10 == 0 else "WARN")
             return
         self._log("order", f"SELL filled {sell['filled']} @ {sell['avg_price']:.2f} (order {sell.get('order_id')})",
                   "TRADE")
@@ -2304,6 +2334,243 @@ class BtstStrategy:
                   f"{'the buy' if fl.get('ref_how') == 'buy' else 'the signal'}); target {target:.2f} = {mult:g} x "
                   f"its price; no top-up, no hedge of its own{hs}; the usual exit rules", jid, True, "flip", "TRADE")
         self._place_target(self.store.get_job(jid), target, "target")
+
+    # ── the AMO entry, a sale outside the desk, an expired option (owner, 29 Dec 2026) ──
+    def amo_entry(self, sig, res, m, price=None):
+        """A signal entered by an AMO LIMIT BUY at its price for the next open (owner,
+        29 Dec 2026: the 15:44 SENSEX call the desk could not take). Placed after the
+        close of the signal's day; the job is that day's BTST, status amo_entry until
+        the buy fills - then open, with every usual rule: the target target_mult x
+        the signal's price (the 09:11 GIFT rule sets it before the open, measured
+        from GIFT's 16:35 open that evening), the open's decision and the top-ups
+        from the fill, the GIFT turn, out at exit_at; no hedge, no entry-day flip.
+        Not filled by exit_at, or a new signal first: cancelled (a part filled is the
+        trade). The job id, or None (said why)."""
+        now = self.now()
+        today = now.date()
+        what = f"{sig['indices']} {sig['strike_price']:g} {sig['side']} @ {sig['price']:g}"
+        px = float(price if price is not None else sig["price"])
+        done = self.store.job_for_trade_date(today.isoformat())
+        why = ("only after the close of a trading day" if not (SP.trading_day(self.cfg, today)
+                                                                and _secs(now) >= _hm(self.c("market_close", "15:45")))
+               else f"today's BTST is already {done['job_id']} ({done.get('status')})" if done
+               else "a trade is still open" if self.store.open_job()
+               else "an AMO entry is already waiting" if self.store.amo_entry_job() else None)
+        if why:
+            self._say(f"AMO entry {what} not placed - {why}", area="entry", level="WARN")
+            return None
+        c = find_option(self.master_fn(), sig["indices"], sig["strike_price"], sig["side"], today)
+        if c is None:
+            self._say(f"AMO entry {what}: no such contract after today - not placed", area="entry", level="WARN")
+            return None
+        nxt = self._next_session(today)
+        lots, sizing = self._size(c, px)
+        if not lots:
+            self._say(f"AMO entry {what}: {sizing} - not placed", area="entry", level="WARN")
+            return None
+        qty = lots * int(c["lot_size"])
+        need = px * qty * 1.05
+        funds = self.broker.funds()
+        if funds is not None and funds < need:
+            self._say(f"AMO entry {what}: {c['symbol']} x{qty} needs about Rs {need:,.0f}, the account has "
+                      f"Rs {funds:,.0f} - not placed", area="entry", level="WARN")
+            return None
+        mult = self.target_mult(sig["indices"])
+        target = tick_round(float(sig["price"]) * mult, c["tick"], up=True)
+        posted = self._ist(m["date"])
+        job = {"job_id": self.store.new_job_id(), "status": "amo_entry", "mode": self.broker.mode,
+               "trade_date": today.isoformat(), "created_at": now.isoformat(timespec="seconds"),
+               "message": {"channel": self.channel, "msg_id": m["id"], "date": posted.isoformat(timespec="seconds"),
+                           "text": m["text"]},
+               "signal": dict(sig, parsed_by=res.get("parsed_by")), "orders": [], "events": [], "contract": c,
+               "days_to_expiry": days_left(c, today), "lots": lots, "sizing": sizing, "target_price": target,
+               "target_mult": mult, "ltp_at_signal": sig["price"],
+               "amo_entry": {"price": px, "qty": qty, "for_day": nxt.isoformat(), "at": self._ts(),
+                             "until": self.c("exit_at", "15:30")}}
+        base = self._amo_gift_base(today, nxt)
+        if base:
+            job["gift_base"] = base
+        jid = self.store.insert_job(job)
+        self._log("order", f"AMO BUY {c['symbol']} x{qty} LIMIT {px:.2f} for the {nxt} open ({self.broker.mode})",
+                  "TRADE")
+        o = (self.broker.place_amo_buy(c, qty, px, day=nxt))
+        o.update(kind="amo_buy", at=self._ts(), price=px)
+        self.store.add_order(jid, o)
+        if not o.get("ok"):
+            self.store.update_job(jid, set_={"status": "failed", "reject_reason": f"AMO buy refused: {o.get('error')}"})
+            self._say(f"AMO BUY {c['symbol']} x{qty} @ {px:.2f} refused ({o.get('error')}) - not entered", jid, True,
+                      "entry", "ERROR")
+            return None
+        self.store.update_job(jid, set_={"amo_entry": dict(job["amo_entry"], order=o)})
+        self._say(f"AMO BUY placed: {c['symbol']} x{qty} ({lots} lot(s)) LIMIT {px:.2f} for the {nxt} open - the "
+                  f"signal {what} of {posted:%d %b %H:%M:%S}. Filled: target {target:.2f} = {mult:g} x the signal's "
+                  f"price (the 09:11 GIFT rule first"
+                  + (f", from GIFT's {base['price']:,.1f} at {str(base.get('time') or '')[11:16]}" if base else
+                     " - GIFT's 16:35 open not known: the target stays")
+                  + f"), then the usual rules; not filled by {self.c('exit_at', '15:30')}: cancelled", jid, True,
+                  "entry", "TRADE")
+        return jid
+
+    def _amo_gift_base(self, today, nxt):
+        """GIFT Nifty's first price of its evening session today (the recorder's), as
+        _gift_base would have read it at 16:35 - only on the contract the morning
+        read uses."""
+        try:
+            evening = [d for d in self.store.gift_sessions_on(today.isoformat()) if d.get("session") == 2]
+            q = self._gift_read("for the AMO entry", 0, "the target stays without it", day=nxt) if evening else None
+        except Exception as e:
+            self._log("gift", f"the AMO entry's GIFT base not read: {e!r}", "WARN")
+            return None
+        if not evening or not q or not evening[-1].get("first"):
+            return None
+        d = evening[-1]
+        if str(d.get("expiry") or "") != str(q.get("expiry") or ""):
+            self._log("gift", f"GIFT's evening session is on {d.get('expiry')}, the morning reads {q.get('expiry')} - "
+                              f"no base: the target stays", "WARN")
+            return None
+        return {"price": float(d["first"]), "time": d.get("first_at"), "expiry": d.get("expiry"), "at": self._ts(),
+                "from": f"the GIFT recorder's session {d.get('session_id')}: its first price"}
+
+    def _amo_entry_pass(self, job):
+        """The AMO entry, every pass: before the open the GIFT reads of any BTST;
+        the market open, its buy watched - filled: the trade; not by exit_at:
+        cancelled."""
+        now = self.now()
+        if not self._market_open(now):
+            self._gift(job)
+            self._gift_target(job)
+            return
+        a = job.get("amo_entry") or {}
+        if now.date().isoformat() < str(a.get("for_day") or ""):
+            return
+        if (self.broker.mode != "paper"
+                and time.time() - self.last_order_check < float(self.c("order_poll_sec", 3))):
+            return
+        self.last_order_check = time.time()
+        st = self.broker.order_state(a.get("order") or {})
+        if st and (st["status"] == "complete" or (st["final"] and st.get("filled"))):
+            self._amo_entry_filled(job, int(st["filled"] or a["qty"]), float(st["avg"] or a["price"]), st)
+            return
+        if st and st["final"]:
+            self._amo_entry_none(job, f"the AMO buy was {st['status']}" + (f" ({st['text']})" if st.get("text") else ""))
+            return
+        if st and st["status"] != a.get("last_status"):
+            self.store.update_job(job["job_id"], set_={"amo_entry": dict(a, last_status=st["status"])})
+            self._log("entry", f"AMO buy {(a.get('order') or {}).get('order_id')} of {job['job_id']} is "
+                               f"{st['status']}" + (f" ({st['filled']} filled)" if st.get("filled") else ""))
+        if _secs(now) >= _hm(self.c("exit_at", "15:30")):
+            self._amo_entry_stop(job, f"{self.c('exit_at', '15:30')} reached")
+
+    def _amo_entry_stop(self, job, why):
+        """The AMO buy cancelled: True once settled - nothing filled (the job not
+        filled) or a part (that part is the trade); False if the cancel is not
+        confirmed (tried again next pass)."""
+        a = job.get("amo_entry") or {}
+        st = self.broker.cancel(a.get("order") or {})
+        self.store.add_order(job["job_id"], {"kind": "amo_buy_cancel", "at": self._ts(), "why": why, "state": st})
+        if st and (st["status"] == "complete" or (st["final"] and st.get("filled"))):
+            self._amo_entry_filled(job, int(st["filled"] or a["qty"]), float(st["avg"] or a["price"]), st)
+            return True
+        if st and st["final"]:
+            self._amo_entry_none(job, f"{why} - the AMO buy cancelled, nothing filled")
+            return True
+        if not a.get("cancel_said"):
+            self.store.update_job(job["job_id"], set_={"amo_entry": dict(a, cancel_said=self._ts())})
+            self._say(f"the AMO buy {(a.get('order') or {}).get('order_id')} ({why}) did not confirm cancelled "
+                      f"({(st or {}).get('status')}) - tried again; check the Angel app", job["job_id"], True,
+                      "entry", "ERROR")
+        return False
+
+    def _amo_entry_none(self, job, why):
+        self.store.update_job(job["job_id"], set_={"status": "not_filled", "reject_reason": why})
+        self._say(f"AMO BUY {job['contract']['symbol']} @ {(job.get('amo_entry') or {}).get('price')} not filled - "
+                  f"{why}; no trade", job["job_id"], True, "entry", "WARN")
+
+    def _amo_entry_filled(self, job, q, px, st):
+        """Filled: an open BTST of its signal's day from here - the open's decision
+        (the target in, top-ups armed) on the next pass, then the usual rules."""
+        jid, c = job["job_id"], job["contract"]
+        now = self.now()
+        pos = {"qty": q, "avg_price": round(px, 2), "invested": round(px * q, 2), "entry_price": round(px, 2),
+               "entry_qty": q, "entry_at": self._ts()}
+        a = dict(job.get("amo_entry") or {}, filled=q, avg=round(px, 2), filled_at=self._ts(), state=st)
+        self.store.update_job(jid, set_={"status": "open", "position": pos, "ltp_high": px, "ltp_low": px,
+                                         "amo_entry": a})
+        self._start_recording(jid, c, pos["entry_at"], datetime.fromisoformat(job["trade_date"]).date())
+        part = q < int(a.get("qty") or q)
+        self._say(f"AMO BUY FILLED {c['symbol']} x{q}" + (f" of {a.get('qty')}" if part else "")
+                  + f" @ {px:.2f} (Rs {px * q:,.0f}; signal {float(job['signal']['price']):g}) - target "
+                    f"{float(job['target_price']):.2f}; the usual rules from now"
+                  + (f", out at once ({self.c('exit_at', '15:30')} passed)"
+                     if _secs(now) >= _hm(self.c("exit_at", "15:30")) else ""), jid, True, "entry", "TRADE")
+
+    def close_outside(self, jid, price, at=None, why="sold outside the desk"):
+        """An open BTST sold outside the desk (the Angel app): closed in the books at
+        that price, no order sent; a signal it was being sold for is not entered
+        later from it. True if closed."""
+        job = self.store.get_job(jid)
+        if not job or job.get("status") != "open":
+            return False
+        q = int(job["position"]["qty"]) - int((job.get("exit_sold") or {}).get("qty") or 0)
+        to = job.get("target_order") or {}
+        if to:
+            self.store.update_job(jid, set_={"target_order": dict(to, final=True, status=to.get("status") or "cancelled")})
+        self.store.add_order(jid, {"kind": "outside_sell", "side": "SELL", "filled": q, "avg_price": float(price),
+                                   "ok": True, "status": "complete", "at": at or self._ts(), "why": why})
+        req = job.get("exit_requested") or {}
+        if req and not req.get("entered"):
+            self.store.update_job(jid, set_={"exit_requested": dict(req, entered=f"not entered from it: {why}")})
+        self._close(self.store.get_job(jid), "sold outside the desk", float(price), None)
+        j = self.store.get_job(jid) or {}
+        r = dict(j.get("result") or {}, outside=why, needs_review=True)
+        if at:
+            r["closed_at"] = at
+        self.store.update_job(jid, set_={"result": r})
+        return True
+
+    def _sold_outside(self, job):
+        """The target found cancelled: the account holds none of the trade any more -
+        sold outside the desk (the Angel app). Closed at Angel's sell price that day
+        (the last price if unknown), to be checked. True if closed."""
+        c = job["contract"]
+        q = int(job["position"]["qty"]) - int((job.get("exit_sold") or {}).get("qty") or 0)
+        held = self.broker.net_qty(c)
+        if held is None or held >= q:
+            return False
+        if held > 0:
+            self._say(f"the account holds {held} of {c['symbol']}, the trade {q} - part sold outside the desk? "
+                      f"Check the Angel app", job["job_id"], True, "exit", "ERROR")
+            return False
+        px = self.broker.sold_price(c) if hasattr(self.broker, "sold_price") else None
+        how = "Angel's sell price today" if px else "the last price (Angel's sell price not known)"
+        px = px or float(job.get("last_ltp") or 0.0)
+        self._say(f"{c['symbol']}: the target was cancelled and the account holds none of it - sold outside the "
+                  f"desk (the Angel app?). Closed in the books @ {px:.2f} ({how}); check it", job["job_id"], True,
+                  "exit", "ERROR")
+        return self.close_outside(job["job_id"], px, why=f"the account held 0 after the target was cancelled ({how})")
+
+    def _expired_out(self, job):
+        """Its option's expiry day past expiry_sell_until (15:31: it stops trading at
+        15:30), or a later day, and still open: no sell can go through - closed in the
+        books as expired at its last price, to be checked; nothing sent (29 Dec 2026:
+        527 sells refused after 15:30). True if closed."""
+        xd = (job.get("contract") or {}).get("expiry_date")
+        now = self.now()
+        today = now.date().isoformat()
+        if (job.get("status") != "open" or not xd or today < xd
+                or (today == xd and _secs(now) < _hm(self.c("expiry_sell_until", "15:31")))):
+            return False
+        px = float(job.get("last_ltp") or (job.get("position") or {}).get("avg_price") or 0.0)
+        req = job.get("exit_requested") or {}
+        if req and not req.get("entered"):      # the signal it was sold for goes in now, not from this sale
+            self.store.update_job(job["job_id"], set_={"exit_requested": dict(req, entered="expired - not sold")})
+        self._close(self.store.get_job(job["job_id"]) or job, "expired (not sold - check the Angel app)", px, None)
+        j = self.store.get_job(job["job_id"]) or {}
+        self.store.update_job(job["job_id"], set_={"result": dict(j.get("result") or {}, needs_review=True)})
+        self._say(f"{job['contract']['symbol']} expired {xd} and the trade was still open (its sells did not go "
+                  f"through) - closed in the books @ {px:.2f}, the last price; the exchange settles it. Check the "
+                  f"Angel app", job["job_id"], True, "exit", "ERROR")
+        return True
 
     # ── close and metrics ───────────────────────────────────────────────────
     def _cost(self, orders):
@@ -2519,6 +2786,9 @@ class BtstStrategy:
             if today > xd or (today == xd and _secs(now) >= _hm(self.c("market_close", "15:45"))):
                 self._hedge_expired(job, h)
             return
+        if today > xd or (today == xd and _secs(now) >= _hm(self.c("expiry_sell_until", "15:31"))):
+            self._hedge_expired(job, h)         # its option stopped trading: no sell can go through (29 Dec 2026)
+            return
         ltp = self._hedge_price(h)
         if ltp:
             hi, lo = max(float(h.get("ltp_high") or ltp), ltp), min(float(h.get("ltp_low") or ltp), ltp)
@@ -2586,6 +2856,9 @@ class BtstStrategy:
     def _hedge_exit(self, job, h, reason):
         """The target cancelled (never two sells), then what is held sold at market."""
         jid, hc, today = job["job_id"], h["contract"], self.now().date().isoformat()
+        if (h.get("exit_fail_status") == "rejected"
+                and time.time() - float(h.get("exit_fail_clock") or 0) < float(self.c("exit_reject_retry_sec", 30))):
+            return
         sold = h.get("exit_sold") or {}
         q = int(h["position"]["qty"]) - int(sold.get("qty") or 0)
         to = h.get("target_order") or {}
@@ -2624,7 +2897,7 @@ class BtstStrategy:
         h["orders"] = list(h.get("orders") or []) + [sell]
         if not sell.get("ok"):
             n = int(h.get("exit_failures") or 0) + 1
-            h["exit_failures"] = n
+            h.update(exit_failures=n, exit_fail_status=sell.get("status"), exit_fail_clock=time.time())
             self._hedge_save(jid, h)
             self._say(f"hedge EXIT SELL {hc['symbol']} x{q} not filled ({sell.get('error')}) - retrying every pass; "
                       f"check the Angel app", jid, n == 1, "hedge", "ERROR")
@@ -2816,6 +3089,13 @@ class BtstStrategy:
                           f"selling it again, then that signal", j["job_id"], True, "resume", "WARN")
         else:
             self._log("resume", "no open trade to resume")
+        aj = self.store.amo_entry_job()
+        if aj:
+            a = aj.get("amo_entry") or {}
+            self._say(f"resuming the AMO entry {aj['job_id']}: BUY {aj['contract']['symbol']} x{a.get('qty')} LIMIT "
+                      f"{a.get('price')} for the {a.get('for_day')} open", area="resume")
+            if hasattr(self.broker, "adopt_amo_buy"):
+                self.broker.adopt_amo_buy(aj)
         self.adopt_hedges()
         today = self.now().date().isoformat()
         for x in self.store.recent_jobs(5):     # sold for a signal, stopped before it went in
@@ -2924,6 +3204,8 @@ class BtstStrategy:
                 self._log(name, f"error: {e!r}\n{traceback.format_exc()}", "ERROR")
         try:
             job = self.store.open_job()
+            if job and job["status"] == "open" and self._expired_out(job):
+                job = self.store.open_job()
             self.managing = bool(job and job["status"] == "open"
                                  and self._market_open(self.now()))
             if job and job["status"] == "open":
@@ -2936,6 +3218,14 @@ class BtstStrategy:
             else:
                 self.status_note = (f"waiting for a signal ({self.c('scan_start', '15:15')} - "
                                     f"{self.c('scan_end', '15:30')})")
+                aj = self.store.amo_entry_job()
+                if aj:
+                    self._amo_entry_pass(aj)
+                    aj = self.store.get_job(aj["job_id"]) or aj
+                    if aj.get("status") == "amo_entry":
+                        a = aj.get("amo_entry") or {}
+                        self.status_note = (f"AMO BUY {aj['contract']['symbol']} x{a.get('qty')} @ {a.get('price')} "
+                                            f"({aj['job_id']}) - waiting for the {a.get('for_day')} open")
             self._pending_entry()
             self._limit_leftovers()
             self._hedges()

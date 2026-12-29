@@ -216,7 +216,8 @@ const SCEN = {hold: "No top-up", topup_50: "Topped up 50%: target trailing",
   average_down_failed: "Average-down buy failed", average_down_skipped: "Average down skipped", closed_on_entry_day: "Closed on the entry day"};
 const EXIT = {gift_reversal: "GIFT turned against us - sold early", target: "Target hit", "target (watched)": "Target hit (watched)", time_exit: "Time exit", new_signal: "Sold for the next signal", overdue_exit: "Exit at the next open (missed day)",
   manual_exit: "Exited from the page", flip_loss: "Down 6%+ from the signal's price on the entry day - switched to the other side",
-  flip: "The BTST switched sides - the hedge sold with it"};
+  flip: "The BTST switched sides - the hedge sold with it", "sold outside the desk": "Sold outside the desk (Angel app) - check it",
+  "expired (not sold - check the Angel app)": "Expired - not sold (check the Angel app)"};
 const MARKET = {open: ["Market open", "ok"], preopen: ["Pre-open", "mid"], closed: ["Market closed", ""], weekend: ["Weekend", ""], holiday: ["Holiday", ""]};
 const OPEN_ROWS = new Set();
 let BUSY = false, LAST = null, EXITING = false, TOGGLING = false;
@@ -783,8 +784,10 @@ function drawTrades(d){
       <th>Now / exit</th><th>P&amp;L</th><th title="the best and the worst the position could have shown, from the buy to the next session's close - after the exit too">Max profit / loss</th><th>Target</th><th title="GIFT Nifty in the morning (gift_target_at - gift_target_until): it can raise the target, measured from its 16:35 open on the entry day; that and the entry day's close below">GIFT Nifty</th><th title="GIFT Nifty's morning move (the 01:00 one for older trades) against the next day's high - a multiple of the signal's price, after the exit too">GIFT vs max target</th><th>Next day</th><th>Result</th><th></th></tr>` +
     rows.map(r => {
       if (!r.job_id) return `<tr class="quiet"><td>${day(r.date)}</td><td class="l" colspan="${COLS - 1}">No signal — ${n0(r.messages_read)} message(s) read in the scan window · no trade</td></tr>`;
-      const open = r.status === "open", parkedRow = r.status === "parked", rej = !open && !parkedRow && r.status !== "closed";
+      const open = r.status === "open", parkedRow = r.status === "parked", amo = r.status === "amo_entry", rej = !open && !parkedRow && !amo && r.status !== "closed";
+      const ae = r.amo_entry || {};
       const result = open ? `<span class="tag open">open</span>` : parkedRow ? `<span class="tag rej">parked</span><div class="n">resumes on ${esc((r.mode || "").toUpperCase())}</div>`
+        : amo ? `<span class="tag open">AMO buy</span><div class="n" style="white-space:normal">LIMIT ${n2(ae.price)} x${n0(ae.qty)} for the ${esc(ae.for_day || "")} open - the usual rules once filled; not filled by ${esc(ae.until || "")}: cancelled</div>`
         : rej ? `<span class="tag rej">${esc(r.status)}</span><div class="n" style="white-space:normal">${esc(r.reason)}</div>`
         : `<span class="tag ${r.net_pnl > 0 ? "win" : "loss"}">${r.net_pnl > 0 ? "win" : "loss"}</span> ${esc(EXIT[r.exit_reason] || r.exit_reason || "")}`;
       const nowNote = open ? (/closed/.test(r.now_source || "") ? "last traded · " + tm(r.now_at) : "live") : tm(r.exit_at);

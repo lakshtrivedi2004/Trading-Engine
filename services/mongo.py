@@ -114,6 +114,11 @@ class MongoStore:
         return self.jobs.find_one({"status": {"$in": list(OPEN_STATUSES)}}, {"_id": 0},
                                   sort=[("created_at", -1)])
 
+    def amo_entry_job(self):
+        """A signal entered by an AMO buy that has not filled yet (status amo_entry - owner, 29 Dec 2026):
+        not an open trade until it fills (btst/strategy.py _amo_entry_pass)."""
+        return self.jobs.find_one({"status": "amo_entry"}, {"_id": 0}, sort=[("created_at", -1)])
+
     def job_for_trade_date(self, trade_date):
         """A BTST entered (or being entered) on trade_date, if any - one a day.
         A paper trade parked by a switch to live does not count."""
