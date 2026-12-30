@@ -787,6 +787,7 @@ function drawTrades(d){
       const open = r.status === "open", parkedRow = r.status === "parked", amo = r.status === "amo_entry", rej = !open && !parkedRow && !amo && r.status !== "closed";
       const ae = r.amo_entry || {};
       const result = open ? `<span class="tag open">open</span>` : parkedRow ? `<span class="tag rej">parked</span><div class="n">resumes on ${esc((r.mode || "").toUpperCase())}</div>`
+        : amo && ae.how === "market_if_gift" ? `<span class="tag open">Open entry</span><div class="n" style="white-space:normal">at market at the ${esc(ae.for_day || "")} open if GIFT Nifty is the signal's way (since its 16:35 open) - else no trade; the usual rules once bought</div>`
         : amo ? `<span class="tag open">AMO buy</span><div class="n" style="white-space:normal">LIMIT ${n2(ae.price)} x${n0(ae.qty)} for the ${esc(ae.for_day || "")} open - the usual rules once filled; not filled by ${esc(ae.until || "")}: cancelled</div>`
         : rej ? `<span class="tag rej">${esc(r.status)}</span><div class="n" style="white-space:normal">${esc(r.reason)}</div>`
         : `<span class="tag ${r.net_pnl > 0 ? "win" : "loss"}">${r.net_pnl > 0 ? "win" : "loss"}</span> ${esc(EXIT[r.exit_reason] || r.exit_reason || "")}`;

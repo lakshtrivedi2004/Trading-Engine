@@ -5315,5 +5315,126 @@ check("the page: the new exit names and the AMO entry row",
       '"sold outside the desk": "Sold outside the desk (Angel app) - check it"' in web.PAGE
       and 'amo = r.status === "amo_entry"' in web.PAGE)
 
+section("38. 30 Dec 2026: a signal entered at the next open at market, only if GIFT Nifty is its way (owner: "
+        "'kal market khulte hi agar GIFT signal ki direction mein hai to market price par trade le lena, baaki "
+        "rules same')")
+
+
+def open38(cfg=None):
+    s_, st_, b_, lg_, sent_ = d37({"gift_target_enabled": True, "gift_target_modify_gap_sec": 0, **(cfg or {})})
+    st_.save_gift_session({"session_id": "2026-10-22-S2", "day": "2026-10-22", "session": 2,
+                           "start": "2026-10-22T16:35:00+05:30", "first": 22600.0,
+                           "first_at": "2026-10-22T16:35:04+05:30", "expiry": "27-Oct-2026"})
+    at(2026, 10, 22, 19, 45)
+    PRICE["ltp"] = 110.0
+    jid_ = s_.amo_entry(SIG37, {"parsed_by": "owner"}, M37, market=True)
+    return s_, st_, b_, lg_, sent_, jid_
+
+
+s38, st38, b38, lg38, sent38, jid38 = open38()
+a38 = st38.get_job(jid38)
+check("19:45: the open entry set - the day's BTST (status amo_entry), no order at the broker tonight, target 210 = "
+      "2 x the signal's 105, GIFT's 16:35 open 22,600 the base, said",
+      a38["status"] == "amo_entry" and a38["amo_entry"]["how"] == "market_if_gift" and not a38["orders"]
+      and not b38.orders and a38["target_price"] == 210.0 and a38["gift_base"]["price"] == 22600.0
+      and a38["amo_entry"]["for_day"] == "2026-10-23" and any("OPEN ENTRY set" in x for x in sent38),
+      str(a38.get("amo_entry")))
+at(2026, 10, 22, 19, 46)
+s38.step()
+check("...the evening: nothing bought, the note says at market at the open if GIFT is the signal's way",
+      st38.get_job(jid38)["status"] == "amo_entry" and "OPEN ENTRY NIFTY27OCT2622800CE" in s38.status_note
+      and not b38.orders, s38.status_note)
+GT["price"] = 22640.0
+at(2026, 10, 23, 9, 13, 2)
+s38.step()
+a38 = st38.get_job(jid38)
+check("Fri 09:13: the usual GIFT rule first (+40: 1.72 x = 180.60), still no order",
+      a38["status"] == "amo_entry" and a38["target_price"] == 180.6 and not b38.orders, str(a38.get("gift_target"))[:200])
+GT["price"] = 22660.0
+PRICE["ltp"] = 125.0
+at(2026, 10, 23, 9, 15, 1)
+s38.step()
+a38 = st38.get_job(jid38)
+g38 = a38["amo_entry"].get("gift_open") or {}
+check("09:15:01: GIFT +60 since 22,600 for our CE - bought at market at once at 125, sized on 125; an open BTST of "
+      "22 Oct; GIFT's open read kept", a38["status"] == "open" and a38["position"]["avg_price"] == 125.0
+      and a38["orders"][-1]["kind"] == "open_buy" and g38.get("with") and g38.get("favour") == 60.0
+      and g38.get("src") == "at the open" and any("BOUGHT AT THE OPEN" in x for x in sent38)
+      and a38["trade_date"] == "2026-10-22", str(g38))
+at(2026, 10, 23, 9, 15, 3)
+s38.step()
+a38 = st38.get_job(jid38)
+check("...the next pass: the open's decision, the target 180.60 at the exchange - the usual rules",
+      a38.get("decision") and a38["orders"][-1]["kind"] == "target_day2" and a38["target_order"]["price"] == 180.6,
+      str(a38["orders"][-1])[:200])
+row38 = next(r for r in stats.by_day([a38]) if r.get("job_id") == jid38)
+check("...the trades table's row says how it was entered", row38["amo_entry"]["how"] == "market_if_gift"
+      and row38["amo_entry"]["gift_open"]["favour"] == 60.0)
+
+s38, st38, b38, lg38, sent38, jid38 = open38()
+GT["price"] = 22560.0
+PRICE["ltp"] = 95.0
+at(2026, 10, 23, 9, 15, 1)
+s38.step()
+a38 = st38.get_job(jid38)
+check("GIFT -40 since its 16:35 open for our CE at the open: not bought - no trade, said why",
+      a38["status"] == "not_filled" and not b38.orders and "not the signal's way" in a38["reject_reason"]
+      and any("OPEN ENTRY NIFTY27OCT2622800CE not bought" in x for x in sent38), a38.get("reject_reason"))
+check("...flat (0) is not its way either", (lambda r: r["status"] == "not_filled")(
+    (lambda t: (GT.update(price=22600.0), at(2026, 10, 23, 9, 15, 1), t[0].step(), t[1].get_job(t[5]))[-1])(open38())))
+
+s38, st38, b38, lg38, sent38, jid38 = open38()
+GT["price"] = 22700.0
+at(2026, 10, 23, 9, 12, 0)
+s38.step()
+GT["fail"] = 5
+PRICE["ltp"] = 112.0
+at(2026, 10, 23, 9, 15, 1)
+s38.step()
+a38 = st38.get_job(jid38)
+check("GIFT not read at the open: the 09:11 read (+100) decides - bought",
+      a38["status"] == "open" and (a38["amo_entry"]["gift_open"] or {}).get("src") == "the 09:11 read", str(a38.get("amo_entry"))[:300])
+
+s38, st38, b38, lg38, sent38, jid38 = open38()
+GT["price"] = 22700.0
+real38 = b38.buy_market
+b38.buy_market = lambda c, q: {"ok": False, "error": "RMS: margin", "filled": 0, "status": "rejected"}
+PRICE["ltp"] = 112.0
+at(2026, 10, 23, 9, 15, 1)
+s38.step()
+a38 = st38.get_job(jid38)
+check("the market buy refused: still waiting, tried again (said once)", a38["status"] == "amo_entry"
+      and a38["amo_entry"]["tries"] == 1 and a38["amo_entry"]["gift_open"]["with"])
+b38.buy_market = real38
+at(2026, 10, 23, 9, 15, 9)
+s38.step()
+check("...the next try fills", st38.get_job(jid38)["status"] == "open")
+s38, st38, b38, lg38, sent38, jid38 = open38()
+GT["price"] = 22700.0
+b38.buy_market = lambda c, q: {"ok": False, "error": "RMS: margin", "filled": 0, "status": "rejected"}
+for hm in ((9, 15, 1), (9, 20, 0)):
+    at(2026, 10, 23, *hm)
+    s38.step()
+check("...never filled by 09:20: no trade", st38.get_job(jid38)["status"] == "not_filled"
+      and "not done by 09:20" in st38.get_job(jid38)["reject_reason"])
+
+s38, st38, b38, lg38, sent38, jid38 = open38()
+s2_ = BtstStrategy(s38.cfg, st38, b38, lambda: MASTER, Model(GOOD), "test_channel", log=lg38.append,
+                   now=lambda: CLOCK["t"], notifier=SimpleNamespace(send=sent38.append), cost_model=CostModel.load())
+s2_.gift_fetch = gift_at
+at(2026, 10, 22, 21, 0)
+s2_.resume()
+check("a restart in the night: the open entry resumed (no order adopted)",
+      any("resuming the open entry" in x for x in lg38 + sent38) and not b38.orders)
+GT["price"] = 22700.0
+PRICE["ltp"] = 111.0
+at(2026, 10, 23, 9, 15, 2)
+s2_.step()
+check("...bought at the open after it", st38.get_job(jid38)["status"] == "open")
+s38, st38, b38, lg38, sent38, jid38 = open38()
+check("a cancel (a new signal first): nothing at the broker - no trade", s38._amo_entry_stop(st38.get_job(jid38), "x")
+      and st38.get_job(jid38)["status"] == "not_filled")
+check("the page: the open entry's row", 'ae.how === "market_if_gift"' in web.PAGE and "Open entry" in web.PAGE)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)

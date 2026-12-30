@@ -144,7 +144,7 @@ def by_day(jobs, quiet_days=()):
             "mae_pct": r.get("mae_pct"), "reason": j.get("reject_reason", ""),
             "signal_price": s.get("price"), "target_mult": j.get("target_mult"),
             "amo_entry": ({k: (j.get("amo_entry") or {}).get(k) for k in ("price", "qty", "for_day", "until", "filled",
-                                                                           "avg")} if j.get("amo_entry") else None),
+                                                                           "avg", "how", "gift_open")} if j.get("amo_entry") else None),
         }
         ext = (j.get("recording") or {}).get("extremes")
         if not ext and avg and p.get("qty"):        # no recording: the high / low seen while the trade was open
