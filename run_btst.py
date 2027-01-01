@@ -44,6 +44,7 @@ from btst.recorder import TickRecorder                             # noqa: E402
 from btst.session import AngelSessions, Api                        # noqa: E402
 from btst.ticks import PriceWatch                                  # noqa: E402
 from btst.strategy import BtstStrategy                             # noqa: E402
+from btst import watchdog as WD                                    # noqa: E402
 from services.mongo import MongoStore                              # noqa: E402
 
 MODE_FILE = os.path.join(ROOT, ".btst_mode")
@@ -310,6 +311,8 @@ def main():
                                      log=BOOK.log)
     reader, reader_at = start_reader(), time.time()
     beat_at, reader_down_said = time.time(), False
+    dog = WD.Watchdog(BOOK.log, notifier.send if notifier else None, cfg.get("watchdog_alert_sec", 180))
+    WD.start(dog, stop)                     # the main loop stuck: said (owner, 1 Jan 2027)
     while not stop.is_set():
         try:
             hols.refresh()                          # once a day
@@ -327,6 +330,7 @@ def main():
             if time.time() - reader_at > READER_RETRY_SEC:
                 reader, reader_at, reader_down_said = start_reader(), time.time(), False
         strategy.step()
+        dog.beat()
         if time.time() - beat_at >= float(cfg.get("heartbeat_sec", 300)):
             beat_at = time.time()
             j = store.open_job()

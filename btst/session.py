@@ -15,7 +15,10 @@ import threading
 import time
 
 from arb.instruments import market_phase, now_ist
+from btst import angelhttp
 from btst.logbook import fmt
+
+angelhttp.patch()                       # SmartApi's GETs with a timeout (1 Jan 2027: the desk stuck 4.5 h in one)
 
 AUTH_CODES = {"AG8001", "AG8002", "AG8003", "AB8050", "AB8051", "AB1010", "AB1011"}
 _AUTH_TEXT = re.compile(r"invalid token|token expired|token is expired|session expired|invalid session|"

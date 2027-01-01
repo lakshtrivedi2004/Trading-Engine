@@ -13,6 +13,10 @@ import threading
 import time
 from types import SimpleNamespace
 
+from btst import angelhttp
+
+angelhttp.patch()                       # SmartApi's GETs with a timeout (1 Jan 2027)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATH = os.path.join(ROOT, ".angel_session.json")
 

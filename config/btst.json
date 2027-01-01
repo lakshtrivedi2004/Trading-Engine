@@ -52,6 +52,7 @@
   "expiry_sell_until": "15:31",
   "open_entry_until": "09:20",
   "open_entry_min_points": 0,
+  "watchdog_alert_sec": 180,
   "target_mult": {"default": 2.0, "SENSEX": 2.0},
   "topup_first_loss_pct": 30.0,
   "topup_first_pct": 50.0,

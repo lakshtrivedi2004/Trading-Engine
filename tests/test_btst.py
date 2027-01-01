@@ -5436,5 +5436,64 @@ check("a cancel (a new signal first): nothing at the broker - no trade", s38._am
       and st38.get_job(jid38)["status"] == "not_filled")
 check("the page: the open entry's row", 'ae.how === "market_if_gift"' in web.PAGE and "Open entry" in web.PAGE)
 
+section("39. 1 Jan 2027: the desk stuck 4.5 h in one Angel call (SmartApi's GETs have no timeout) - the GETs given "
+        "SmartApi's own 7 s, and a watchdog that says when the main loop stops")
+import socket as _sock39                                          # noqa: E402
+import time as _time39                                           # noqa: E402
+import btst.session                                              # noqa: E402,F401
+from btst import angelhttp as AH, watchdog as WD                  # noqa: E402
+from SmartApi.smartConnect import SmartConnect as _SC39           # noqa: E402
+
+check("the desk's session modules patch SmartConnect's GET once", getattr(_SC39, "_btst_get_timeout", False)
+      and AH.patch() is False)
+_srv39 = _sock39.socket()
+_srv39.bind(("127.0.0.1", 0))
+_srv39.listen(5)                                                  # accepts, never answers: no TLS handshake
+_sc39 = _SC39(api_key="x", timeout=1)
+_sc39._rootUrl = f"https://127.0.0.1:{_srv39.getsockname()[1]}"
+_t39 = _time39.time()
+_r39 = _sc39.individual_order_details("uid-1")
+_el39 = _time39.time() - _t39
+_srv39.close()
+check("a server that takes the connection and never answers (the 11:24 handshake): individual_order_details gives "
+      "up after its timeout and returns None - the desk reads the order as unreadable and goes on",
+      _r39 is None and _el39 < 5, f"{_r39} in {_el39:.1f}s")
+_seen39 = {}
+_rg39 = AH.requests.get
+
+
+def _fake_get39(url, **k):
+    _seen39.update(k)
+    return SimpleNamespace(status_code=200, text='{"status": true, "data": {"orderstatus": "open"}}')
+
+
+AH.requests.get = _fake_get39
+try:
+    _ok39 = _SC39(api_key="x").individual_order_details("uid-2")
+finally:
+    AH.requests.get = _rg39
+check("...an answer reads as before; the timeout is SmartApi's own (7 s)", _ok39["data"]["orderstatus"] == "open"
+      and _seen39.get("timeout") == 7.0, str({k: v for k, v in _seen39.items() if k != "headers"}))
+
+CLK39, LOG39, TG39 = {"t": 1000.0}, [], []
+dog39 = WD.Watchdog(LOG39.append, TG39.append, 180, clock=lambda: CLK39["t"])
+dog39.beat()
+CLK39["t"] += 100
+check("the watchdog: a pass 100 s ago - quiet", dog39.check() is False and not LOG39 and not TG39)
+CLK39["t"] += 90
+check("...no pass for 190 s: one ERROR with where the main thread is, one Telegram alert",
+      dog39.check() is True and "ERROR" in LOG39[-1] and "Where:" in LOG39[-1] and "File" in LOG39[-1]
+      and len(TG39) == 1 and "BTST DESK STUCK" in TG39[0], LOG39[-1][:300])
+CLK39["t"] += 600
+check("...said once per stall", dog39.check() is False and len(TG39) == 1)
+dog39.beat()
+check("...a pass again: said, and watched again from there", "running again after 13.2 min" in LOG39[-1]
+      and "RUNNING AGAIN" in TG39[-1] and dog39.stalled_at is None and dog39.check() is False, LOG39[-1])
+_R39 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_rb39 = open(os.path.join(_R39, "run_btst.py")).read()
+check("run_btst.py: the watchdog started, beaten after every pass; watchdog_alert_sec 180 in config",
+      "WD.start(dog, stop)" in _rb39 and "strategy.step()\n        dog.beat()" in _rb39
+      and _json.load(open(os.path.join(_R39, "config", "btst.json")))["watchdog_alert_sec"] == 180)
+
 print(f"\n{'=' * 64}\n  {PASS} passed, {FAIL} failed\n{'=' * 64}")
 sys.exit(1 if FAIL else 0)
